@@ -149,6 +149,7 @@ def test_buried_entry_on_arch_phantom_is_rejected():
     this used to be caught only by proxy, through the burial bound.
     """
     ct, mask, analysis = _setup(with_arch=True)
+    analysis.left_pedicle_width = 9.0  # Explicit diameter fixture for this test.
     grader = ScrewGrader(mask, ct)
     diagnostics = {}
     generate_candidates(grader, analysis, "left", PlannerConfig(), diagnostics=diagnostics)
@@ -179,6 +180,7 @@ def test_optimizer_bounds_runtime_and_caps_diameter_step_down():
     keep 15 mm ahead of it.
     """
     ct, mask, analysis = _setup()
+    analysis.left_pedicle_width = 9.0  # Explicit diameter fixture for this test.
     grader = ScrewGrader(mask, ct)
     tried = []
     graded = grader.evaluate_batch
@@ -284,6 +286,7 @@ def test_the_tip_margin_follows_the_named_relief_not_the_wall_clearance():
 # ------------------------------------------------------------------- behaviour
 def test_diameter_steps_down_when_recommendation_does_not_fit():
     ct, mask, analysis = _setup()
+    analysis.left_pedicle_width = 9.0  # Explicit diameter fixture for this test.
     grader = ScrewGrader(mask, ct)
     planner = make_planner(grader, PlannerConfig())
     recommended = planner._compute_diameter(analysis.left_pedicle_width, analysis.vertebra.name)
@@ -1279,3 +1282,354 @@ def test_keep_longest_per_trajectory_drops_the_shorter_siblings():
     assert sorted(c.length for c in kept) == [35.0, 45.0]
     # Best first, among what survived.
     assert [c.score for c in kept] == sorted((c.score for c in kept), reverse=True)
+
+
+def test_facet_filter_precedes_endplate_band_and_penalty_is_in_breakdown():
+    from tests.test_breach_classification import _two_level
+
+    _, _, analysis = _setup()
+    analysis.upper_endplate_normal = np.array([0.0, 0.0, 1.0])
+    grader = ScrewGrader(_two_level())
+    entries = np.array([[30.0, 48.0, z] for z in (20.0, 34.0, 36.0)])
+    targets = entries + np.array([[0.0, -30.0, -8.0], [0.0, -30.0, -8.0], [0.0, -30.0, 0.0]])
+    lengths = np.linalg.norm(targets - entries, axis=1)
+    batch = BatchResult(np.zeros(3), np.ones(3), np.full(3, 300.0), np.full(3, 300.0))
+    config = PlannerConfig(endplate_tolerance_deg=5.0)
+    weights = OptimizerWeights(safety=2.0)
+    ranked = score_candidates(
+        batch, entries, targets, lengths, 2.0, analysis, "left", config, weights,
+        grader=grader,
+    )
+
+    assert {c.entry[2] for c in ranked} == {20.0, 34.0}
+    assert all(endplate_band_relaxed_warning(5.0) in c.warnings for c in ranked)
+    contacting = next(c for c in ranked if c.entry[2] == 34.0)
+    assert contacting.components["facet"] == pytest.approx(-0.25)
+    assert contacting.score == pytest.approx(
+        sum(getattr(weights, name) * value for name, value in contacting.components.items()
+            if name != "facet") - 0.25 * weights.safety
+    )
+
+
+def _l5_length_phantom():
+    zz, yy, xx = np.ogrid[:42, :65, :66]
+    # At x=32 the body's front and rear voxel faces lie at y=5 and y=40.
+    # Its curved anterior wall and slanted posterior wall vary across x.
+    body = ((xx >= 10) & (xx <= 55) & (zz >= 8) & (zz <= 32)
+            & (yy >= 6 + ((xx - 30) ** 2 // 100)) & (yy <= 40 + (32 - xx) // 4))
+    pedicle = ((abs(xx - 32) <= 4) & (abs(zz - 20) <= 4) & (yy >= 38) & (yy <= 55))
+    mask = sitk.GetImageFromArray(np.where(body | pedicle, 27, 0).astype(np.uint8))
+    mask.SetOrigin((0.0, -0.5, 0.0))
+    ct = sitk.GetImageFromArray(np.where(body | pedicle, 450, -50).astype(np.int16))
+    ct.CopyInformation(mask)
+    analyzer = PedicleAnalyzer(mask)
+    analysis = analyzer.analyze_pedicle(analyzer.get_available_vertebrae()[0])
+    analysis.left_pedicle_center = np.array([32.0, 48.0, 20.0])
+    analysis.left_pedicle_axis = np.array([0.0, 1.0, 0.0])
+    analysis.left_pedicle_width = 9.0
+    analysis.success = True
+    return ct, mask, analysis
+
+
+def test_l5_body_target_uses_local_voxel_faces_for_each_ray():
+    from src.core.trajectory_optimizer import l5_length_target
+
+    ct, mask, analysis = _l5_length_phantom()
+    measure = l5_length_target(ScrewGrader(mask, ct), analysis.vertebral_body_center)
+    direction = np.array([0.0, -1.0, 0.0])
+    assert measure is not None
+    assert measure(np.array([20.0, 55.0, 20.0]), direction) == pytest.approx(12 + 0.8 * (49 - 12))
+    assert measure(np.array([44.0, 55.0, 20.0]), direction) == pytest.approx(18 + 0.8 * (49 - 18))
+    assert measure(np.array([5.0, 55.0, 20.0]), direction) is None
+
+
+@pytest.mark.parametrize(("margin", "body_available", "expected"), [
+    (2.0, True, 45.0),
+    (8.0, True, 40.0),
+    (2.0, False, 47.5),
+])
+def test_optimizer_selects_l5_catalogue_length_on_each_ray(
+    monkeypatch, margin, body_available, expected,
+):
+    from src.core import trajectory_optimizer
+
+    ct, mask, analysis = _l5_length_phantom()
+    if not body_available:
+        analysis.vertebral_body_center = None
+    lengths = np.array([35.0, 40.0, 45.0, 47.5])
+    entries = np.tile([32.0, 54.99, 20.0], (len(lengths), 1))
+    targets = entries - lengths[:, None] * np.array([0.0, 1.0, 0.0])
+    monkeypatch.setattr(trajectory_optimizer, "generate_candidates",
+                        lambda *args, **kwargs: (entries, targets, lengths))
+    config = PlannerConfig(anterior_margin_mm=margin, implant_lengths_mm=tuple(lengths))
+    ranked = optimize_screw(ScrewGrader(mask, ct), analysis, "left", config)
+
+    assert [candidate.length for candidate in ranked] == [expected]
+
+
+def test_l5_length_tie_chooses_shorter_catalogue_size():
+    from src.core.trajectory_optimizer import keep_longest_per_trajectory
+
+    candidates = [_construct_candidate([32.0, 55.0, 20.0], 0.0, score)
+                  for score in (0.8, 1.0)]
+    for candidate, length in zip(candidates, (40.0, 45.0), strict=True):
+        candidate.length = length
+        candidate.target = candidate.entry - np.array([0.0, length, 0.0])
+
+    selected = keep_longest_per_trajectory(candidates, target_length=lambda *_: 42.5)
+    assert [candidate.length for candidate in selected] == [40.0]
+
+
+@pytest.mark.parametrize(("label", "maximum", "angles", "expected"), [
+    (26, 45.0, [-3.7, 19.9, 20.0, 35.0, 40.0, 40.1], [20.0, 35.0, 40.0]),
+    (27, 35.0, [-3.7, 14.9, 15.0, 35.0, 35.1], [15.0, 35.0]),
+    (26, 35.0, [-3.7, 19.9], [19.9]),
+    (27, 10.0, [-3.7, 10.0, 15.0], [10.0]),
+    (28, 45.0, [-3.7, 10.0, 45.0], [10.0, 45.0]),
+    (32, 45.0, [-3.7, 10.0, 45.0], [-3.7, 10.0, 45.0]),
+])
+def test_l5_and_s1_convergence_only_filters_an_existing_pool(label, maximum, angles, expected):
+    _, _, analysis = _setup()
+    analysis.vertebra.label = label
+    entries = np.tile([60.0, 58.0, 32.0], (len(angles), 1))
+    radians = np.radians(angles)
+    directions = np.column_stack([-np.sin(radians), -np.cos(radians), np.zeros(len(angles))])
+    lengths = np.full(len(angles), 30.0)
+    targets = entries + lengths[:, None] * directions
+    batch = BatchResult(np.zeros(len(angles)), np.ones(len(angles)),
+                        np.full(len(angles), 300.0), np.full(len(angles), 300.0))
+    config = PlannerConfig(max_convergence_deg=maximum, endplate_parallel=False)
+    ranked = score_candidates(batch, entries, targets, lengths, 5.0, analysis, "left",
+                              config, OptimizerWeights())
+    assert sorted(c.convergence_deg for c in ranked) == pytest.approx(expected)
+    relaxed = label in (26, 27) and min(expected) < {26: 20.0, 27: 15.0}[label]
+    assert all(
+        any(w.startswith("Convergence window relaxed") for w in c.warnings) == relaxed
+        for c in ranked
+    )
+
+
+def test_convergence_filter_uses_existing_endplate_pool():
+    _, _, analysis = _setup()
+    analysis.vertebra.label = 27
+    analysis.upper_endplate_normal = np.array([0.0, 0.0, 1.0])
+    entries = np.tile([60.0, 58.0, 32.0], (2, 1))
+    targets = entries + np.array([[-7.0, -30.0, 0.0], [-12.0, -30.0, 12.0]])
+    lengths = np.linalg.norm(targets - entries, axis=1)
+    batch = BatchResult(np.zeros(2), np.ones(2), np.full(2, 300.0), np.full(2, 300.0))
+    config = PlannerConfig(endplate_parallel=True, endplate_tolerance_deg=5.0)
+
+    ranked = score_candidates(batch, entries, targets, lengths, 5.0, analysis, "left",
+                              config, OptimizerWeights())
+    assert len(ranked) == 1
+    np.testing.assert_array_equal(ranked[0].target, targets[0])
+    assert not any(w.startswith(ENDPLATE_BAND_RELAXED_PREFIX) for w in ranked[0].warnings)
+
+
+def test_optimizer_defers_convergence_relaxation_across_diameters(monkeypatch):
+    from src.core import trajectory_optimizer
+
+    ct, mask, analysis = _setup()
+    analysis.vertebra.label = 27
+    mask = sitk.ChangeLabel(mask, changeMap={28: 27})
+    grader = ScrewGrader(mask, ct)
+    batch = BatchResult(np.zeros(1), np.ones(1), np.full(1, 300.0), np.full(1, 300.0))
+    tried = []
+
+    def generate(*args, corridor_radius_mm, **kwargs):
+        diameter = corridor_radius_mm * 2
+        tried.append(diameter)
+        angle = np.radians(13.5 if len(tried) == 1 else 20.0)
+        entries = np.array([[60.0, 58.0, 32.0]])
+        targets = entries + 30.0 * np.array([[-np.sin(angle), -np.cos(angle), 0.0]])
+        return entries, targets, np.array([30.0])
+
+    monkeypatch.setattr(trajectory_optimizer, "generate_candidates", generate)
+    monkeypatch.setattr(trajectory_optimizer, "anterior_margin_clear", lambda *_: np.ones(1, bool))
+    monkeypatch.setattr(grader, "evaluate_batch", lambda *args, **kwargs: batch)
+    candidates = optimize_screw(grader, analysis, "left", PlannerConfig(endplate_parallel=False))
+
+    assert tried == [5.5, 5.0]
+    assert candidates[0].convergence_deg == pytest.approx(20.0)
+    assert not any("Convergence window relaxed" in w for w in candidates[0].warnings)
+
+
+def test_l5_body_target_uses_half_up_indices_on_anisotropic_grid():
+    from src.core.trajectory_optimizer import l5_length_target
+
+    bone = np.zeros((30, 55, 76), np.uint8)
+    bone[5:20, 12:32, 15:60] = 27
+    mask = sitk.GetImageFromArray(bone)
+    mask.SetSpacing((0.75, 1.25, 1.5))
+    mask.SetOrigin((3.25, -7.25, 11.0))
+    body_center = np.array(mask.TransformContinuousIndexToPhysicalPoint((22.5, 22.0, 12.0)))
+    start = np.array(mask.TransformContinuousIndexToPhysicalPoint((40.0, 44.0, 12.0)))
+
+    measure = l5_length_target(ScrewGrader(mask), body_center)
+
+    assert measure is not None
+    assert measure(start, np.array([0.0, -1.0, 0.0])) == pytest.approx(35.625)
+
+
+@pytest.mark.parametrize("sweep_angle", [22.5, 12.5, None])
+def test_s1_optimizer_sweeps_about_body_before_skipping_divergence(monkeypatch, sweep_angle):
+    from src.core import trajectory_optimizer
+
+    ct, mask, analysis = _setup()
+    mask = sitk.ChangeLabel(mask, changeMap={28: 26})
+    analysis.vertebra.label = 26
+    grader = ScrewGrader(mask, ct)
+    batch = BatchResult(np.zeros(1), np.ones(1), np.full(1, 300.0), np.full(1, 300.0))
+    stages = []
+
+    def generate(*args, body_centered, body_convergence_window=None, **kwargs):
+        stages.append((body_centered, body_convergence_window))
+        use_angle = body_centered and sweep_angle is not None and (
+            sweep_angle >= body_convergence_window[0]
+        )
+        angle = np.radians(sweep_angle if use_angle else -3.7)
+        entries = np.array([[60.0, 58.0, 32.0]])
+        targets = entries + 30.0 * np.array([[-np.sin(angle), -np.cos(angle), 0.0]])
+        return entries, targets, np.array([30.0])
+
+    monkeypatch.setattr(trajectory_optimizer, "generate_candidates", generate)
+    monkeypatch.setattr(trajectory_optimizer, "anterior_margin_clear", lambda *_: np.ones(1, bool))
+    monkeypatch.setattr(grader, "evaluate_batch", lambda *args, **kwargs: batch)
+    rejections: set[str] = set()
+    ranked = optimize_screw(grader, analysis, "left", PlannerConfig(), rejections=rejections)
+
+    assert (False, None) in stages and (True, (20.0, 35.0)) in stages
+    if sweep_angle != 22.5:
+        assert (True, (0.0, 35.0)) in stages
+    if sweep_angle is not None:
+        assert [candidate.convergence_deg for candidate in ranked] == pytest.approx([sweep_angle])
+        assert any("Convergence window relaxed" in w for w in ranked[0].warnings) == (
+            sweep_angle < 20.0
+        )
+    else:
+        assert ranked == []
+        assert "no converging trajectory found" in rejections
+
+
+def test_negative_convergence_cannot_set_the_endplate_pool():
+    _, _, analysis = _setup()
+    analysis.vertebra.label = 27
+    analysis.upper_endplate_normal = np.array([0.0, 0.0, 1.0])
+    entries = np.tile([60.0, 58.0, 32.0], (2, 1))
+    targets = entries + np.array([[2.0, -30.0, 0.0], [-12.0, -30.0, 12.0]])
+    lengths = np.linalg.norm(targets - entries, axis=1)
+    batch = BatchResult(np.zeros(2), np.ones(2), np.full(2, 300.0), np.full(2, 300.0))
+
+    ranked = score_candidates(
+        batch, entries, targets, lengths, 5.0, analysis, "left",
+        PlannerConfig(endplate_tolerance_deg=5.0), OptimizerWeights(),
+    )
+
+    assert [c.convergence_deg for c in ranked] == pytest.approx([21.80140949])
+    assert endplate_band_relaxed_warning(5.0) in ranked[0].warnings
+
+
+@pytest.mark.parametrize("first_facet_grade", [2, 3])
+def test_optimizer_compares_facet_fallbacks_across_diameters(monkeypatch, first_facet_grade):
+    from src.core import trajectory_optimizer
+
+    ct, mask, analysis = _setup()
+    analysis.vertebra.label = 27
+    grader = ScrewGrader(sitk.ChangeLabel(mask, changeMap={28: 27}), ct)
+    batch = BatchResult(np.zeros(1), np.ones(1), np.full(1, 300.0), np.full(1, 300.0))
+    tried = []
+
+    def generate(*args, corridor_radius_mm, body_centered, body_convergence_window, **kwargs):
+        diameter = corridor_radius_mm * 2
+        tried.append((diameter, body_convergence_window))
+        if body_centered or diameter not in (5.5, 5.0):
+            return np.empty((0, 3)), np.empty((0, 3)), np.empty(0)
+        angle = np.radians(13.5 if diameter == 5.5 else 22.5)
+        entries = np.array([[60.0, 58.0, 32.0]])
+        targets = entries + 30.0 * np.array([[-np.sin(angle), -np.cos(angle), 0.0]])
+        return entries, targets, np.array([30.0])
+
+    def facets(_grader, entries, _targets, diameter, _label):
+        return np.full(len(entries), first_facet_grade if diameter == 5.5 else 2)
+
+    monkeypatch.setattr(trajectory_optimizer, "generate_candidates", generate)
+    monkeypatch.setattr(trajectory_optimizer, "facet_violation_grades_batch", facets)
+    monkeypatch.setattr(trajectory_optimizer, "anterior_margin_clear", lambda *_: np.ones(1, bool))
+    monkeypatch.setattr(grader, "evaluate_batch", lambda *args, **kwargs: batch)
+    candidates = optimize_screw(grader, analysis, "left", PlannerConfig(endplate_parallel=False))
+
+    assert tried == [
+        (d, window) for window in (None, (15.0, 35.0), (0.0, 35.0)) for d in (5.5, 5.0, 4.5)
+    ]
+    assert [(c.diameter, c.facet_grade) for c in candidates] == [(5.0, 2)]
+    assert candidates[0].convergence_deg == pytest.approx(22.5)
+    assert not any("Convergence window relaxed" in w for w in candidates[0].warnings)
+
+
+def test_l5_body_target_spans_concavity_without_including_thick_pedicle():
+    from src.core.trajectory_optimizer import l5_length_target
+
+    bone = np.zeros((65, 100, 85), np.uint8)
+    bone[12:52, 12:60, 12:70] = 27
+    bone[12:52, 31:39, 12:40] = 0
+    bone[23:40, 57:82, 18:35] = 27
+    grader = ScrewGrader(sitk.GetImageFromArray(bone))
+    isthmus = np.array([26., 72., 31.])
+    measure = l5_length_target(grader, np.array([53., 30., 31.]), 17., isthmus=isthmus)
+
+    assert measure is not None
+    # Crossings are at 20 and 70 mm. The posterior 17 mm pedicle is excluded.
+    assert measure(np.array([26., 81.5, 31.]), np.array([0., -1., 0.])) == pytest.approx(60.0, abs=1.0)
+
+
+def test_optimizer_finds_a_real_body_sweep_ray_on_diverging_s1_axis():
+    from tests.test_auto_screw_planner import _make_analysis
+
+    bone = np.zeros((45, 80, 80), dtype=np.uint8)
+    bone[8:38, 10:66, 8:72] = 26
+    mask = sitk.GetImageFromArray(bone)
+    ct = sitk.GetImageFromArray(np.where(bone, 450, -50).astype(np.int16))
+    grader = ScrewGrader(mask, ct)
+    angle = np.radians(75)
+    analysis = _make_analysis(
+        label=26, name="S1", left_center=np.array([46., 53., 20.]),
+        left_axis=np.array([-np.sin(angle), np.cos(angle), 0.]),
+        body_center=np.array([36., 36., 20.]),
+    )
+    config = PlannerConfig(max_convergence_deg=28.0, endplate_parallel=False,
+                           implant_diameters_mm=(4.0,), implant_lengths_mm=(30.0,))
+    heads, tips, _ = generate_candidates(grader, analysis, "left", config)
+    assert len(heads)
+    assert np.max(_trajectory_angles(tips - heads, "left")[0]) < 20.0
+
+    ranked = optimize_screw(grader, analysis, "left", config)
+
+    assert ranked
+    assert all(20.0 - 1e-9 <= candidate.convergence_deg <= 28.0 + 1e-9 for candidate in ranked)
+    assert not any("Convergence window relaxed" in w for c in ranked for w in c.warnings)
+    assert all(candidate.breach_mm == 0.0 for candidate in ranked)
+
+
+def test_facet_fallback_selects_lower_grade_before_the_endplate_band(monkeypatch):
+    from src.core import trajectory_optimizer
+
+    ct, mask, analysis = _setup()
+    analysis.vertebra.label = 27
+    analysis.upper_endplate_normal = np.array([0., 0., 1.])
+    entries = np.tile([60., 58., 32.], (2, 1))
+    targets = entries + np.array([[-12., -30., 12.], [-12., -30., 0.]])
+    lengths = np.linalg.norm(targets - entries, axis=1)
+    batch = BatchResult(np.zeros(2), np.ones(2), np.full(2, 300.), np.full(2, 300.))
+    monkeypatch.setattr(
+        trajectory_optimizer, "facet_violation_grades_batch", lambda *_: np.array([2, 3])
+    )
+
+    ranked = score_candidates(
+        batch, entries, targets, lengths, 5.0, analysis, "left",
+        PlannerConfig(endplate_tolerance_deg=5.0), OptimizerWeights(),
+        grader=ScrewGrader(mask, ct), allow_facet_violation=True,
+    )
+
+    assert [c.facet_grade for c in ranked] == [2]
+    assert ranked[0].convergence_deg == pytest.approx(21.80140949)
+    assert endplate_band_relaxed_warning(5.0) in ranked[0].warnings

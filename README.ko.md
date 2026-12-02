@@ -195,7 +195,7 @@ data/README.md   로컬 데이터 보호 안내; 임상 데이터 없음
 - 자동 계획은 기하학 기반 연구 기능이며 임상적으로 검증된 내비게이션이 아닙니다.
 - 결과는 DICOM geometry와 segmentation 정확도에 영향을 받습니다.
 - 변형, 골절, 삽입물, artifact, 이행성 척추 및 부정확한 segmentation은 제안을 무효화할 수 있습니다.
-- 척추경 협부(isthmus) 탐지는 기하학적 방식(TotalSegmentator mask의 coronal 단면 최소 면적 탐색)이며 변형 척추에서는 검증되지 않았습니다.
+- 척추경 협부는 면적이 가장 작은 관상 단면에서 찾습니다. 관상 단면 및 세부영역의 폭은 내접 직경으로 측정하며, 해상도가 낮은 마스크에서는 한 복셀만큼 작게 측정될 수 있습니다. 척추 변형은 단면 선택과 폭에 모두 영향을 줄 수 있습니다.
 - Standalone 빌드는 Apple Silicon macOS와 Windows x64용으로 제공하며 Intel macOS와 Linux 패키지는 제공하지 않습니다.
 - Standalone에 TotalSegmentator가 포함됩니다. Windows 빌드에는 Spine Only 모델만 들어 있고 그 밖의 모델은 처음 쓸 때 내려받습니다. 분할에는 많은 메모리와 저장공간이 필요할 수 있습니다.
 - 선택적 척추경 세부영역(subregion) 모델(nnU-Net 기반 pedicle/corpus/lamina 라벨 정밀화)은 `nnunetv2`가 설치된 소스 환경이 필요하며, standalone 패키지에서는 지원하지 않습니다.

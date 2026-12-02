@@ -294,12 +294,12 @@ def _make_one_sided_coronal_phantom(label: int = 28, with_left: bool = True) -> 
 
 
 def _make_sliver_corridor_phantom(label: int = 28) -> sitk.Image:
-    """An 8 mm pedicle corridor with a solid medial fragment beside it.
+    """A 9 mm pedicle corridor with a solid medial fragment beside it.
 
     Reproduces the spec's L2-right failure at phantom scale.  For four coronal
     slices in the middle of the left corridor a 3 x 10 mm fragment (a superior
     articular process tip in the real mask) sits 7 mm lateral of the midline,
-    medial to the real 8 mm pedicle at 14.5 mm.  The "candidate nearest the
+    medial to the real 9 mm pedicle at 15 mm.  The "candidate nearest the
     midline" rule picks the fragment, the minimum-area rule then makes it the
     isthmus, and the level is reported as a 3 mm pedicle.  The right corridor
     has no fragment, so the two sides show the same failure side by side.
@@ -315,7 +315,7 @@ def _make_sliver_corridor_phantom(label: int = 28) -> sitk.Image:
     ped = np.zeros_like(body)
     for cx in (30, 60):
         ped |= (
-            (xx >= cx - 4) & (xx < cx + 4)          # exactly 8 voxels = 8.0 mm
+            (xx >= cx - 4) & (xx <= cx + 4)         # exactly 9 voxels = 9.0 mm
             & (np.abs(zz - 32) <= 6)
             & (yy >= 44)
             & (yy < 62)
@@ -379,7 +379,7 @@ def _nearest_neighbour_upsample(image: sitk.Image, factor: int) -> sitk.Image:
 
 
 def _make_narrow_corridor_phantom(label: int = 29) -> sitk.Image:
-    """A lumbar vertebra whose only pedicle corridor is 2 mm wide.
+    """A lumbar vertebra whose only pedicle corridor is 3 mm wide.
 
     Anatomically impossible at L3, and fused to the body in every axial slice,
     so the axial re-check has no second opinion to offer either: exactly the
@@ -391,7 +391,7 @@ def _make_narrow_corridor_phantom(label: int = 29) -> sitk.Image:
     ped = np.zeros_like(body)
     for cx in (30, 60):
         ped |= (
-            (xx >= cx) & (xx < cx + 2)              # exactly 2 voxels = 2.0 mm
+            (xx >= cx) & (xx < cx + 3)              # exactly 3 voxels = 3.0 mm
             & (np.abs(zz - 32) <= 6)
             & (yy >= 44)
             & (yy < 62)
@@ -404,13 +404,13 @@ def _make_narrow_corridor_phantom(label: int = 29) -> sitk.Image:
 def _make_notched_corridor_phantom(notch_slices: int, label: int = 28) -> sitk.Image:
     """A left corridor interrupted by ``notch_slices`` blank coronal slices.
 
-    The left corridor is an 8 x 13 mm box (104 mm2) from y = 44 to y = 55, then
+    The left corridor is a 9 x 13 mm box (117 mm2) from y = 44 to y = 55, then
     ``notch_slices`` slices where that side has nothing, then a narrower
     5 x 7 mm box (35 mm2) -- the true isthmus -- for five more slices.  The
     right corridor runs straight through, so a notched slice is never blank in
     the coronal plane and the walk has to decide for itself whether the left
     corridor ended.  Bridging the notch reaches the 5 mm distal isthmus;
-    stopping at it leaves only the 8 mm proximal box.
+    stopping at it leaves only the 9 mm proximal box.
     """
     Z, Y, X = 60, 90, 90
     zz, yy, xx = np.mgrid[0:Z, 0:Y, 0:X]
@@ -418,7 +418,7 @@ def _make_notched_corridor_phantom(notch_slices: int, label: int = 28) -> sitk.I
     notch_start = 56
     far_start = notch_start + notch_slices
     far_end = far_start + 5
-    near = (xx >= 56) & (xx < 64) & (np.abs(zz - 32) <= 6) & (yy >= 44) & (yy < notch_start)
+    near = (xx >= 56) & (xx <= 64) & (np.abs(zz - 32) <= 6) & (yy >= 44) & (yy < notch_start)
     far = (
         (xx >= 58) & (xx < 63) & (np.abs(zz - 32) <= 3)
         & (yy >= far_start) & (yy < far_end)
@@ -458,7 +458,7 @@ def _make_fine_corridor_phantom(z_step: bool = False, label: int = 28) -> sitk.I
     Reproduces the geometry of a CT-guided refined mask: 0.4 x 0.4 mm coronal
     voxels with 1.0 mm slices.  The corridor runs from y = 70 to y = 99 and is
     6.4 mm across everywhere except for three slices (y = 84..86) where it
-    narrows to 4.0 mm, so the area-ratio window around the isthmus is exactly
+    narrows to 4.4 mm, so the area-ratio window around the isthmus is exactly
     three records -- 1.2 mm of AP travel, far too short to fit a direction to.
 
     With ``z_step=True`` the corridor shifts up by exactly one 1.0 mm slice at
@@ -472,7 +472,7 @@ def _make_fine_corridor_phantom(z_step: bool = False, label: int = 28) -> sitk.I
     step = (yy >= 85) & z_step
     in_z = (zz >= 14 + step) & (zz <= 25 + step)
     narrow = (yy >= 84) & (yy <= 86)
-    in_x = np.where(narrow, (xx >= 125) & (xx <= 134), (xx >= 122) & (xx <= 137))
+    in_x = np.where(narrow, (xx >= 125) & (xx <= 135), (xx >= 122) & (xx <= 137))
     corridor = (yy >= 70) & (yy < 100) & in_z & in_x
     arr = np.zeros((Z, Y, X), dtype=np.uint8)
     arr[body | corridor] = label
@@ -875,13 +875,13 @@ class TestCoronalIsthmus:
         result = analyzer.analyze_pedicle(vertebra)
 
         assert result.success and result.method == "coronal_isthmus"
-        # Both corridors are the same 8 mm box; only the left one has a
+        # Both corridors are the same 9 mm box; only the left one has a
         # fragment beside it, so both sides must report the same width.
-        assert 7.5 <= result.left_pedicle_width <= 8.5
-        assert 7.5 <= result.right_pedicle_width <= 8.5
+        assert 8.5 <= result.left_pedicle_width <= 9.5
+        assert 8.5 <= result.right_pedicle_width <= 9.5
         # The isthmus centre stays on the corridor axis (x = 60), not on the
         # fragment at x = 52.
-        assert result.left_pedicle_center[0] == pytest.approx(59.5, abs=1.0)
+        assert result.left_pedicle_center[0] == pytest.approx(60.0, abs=1.0)
 
     def test_nearest_neighbour_upsampled_mask_keeps_the_true_width(self):
         """A 2 mm mask pushed onto a 0.5 mm grid must still measure 8 mm."""
@@ -902,7 +902,7 @@ class TestCoronalIsthmus:
 
     @pytest.mark.parametrize(
         "notch_slices, expected_width_mm, expected_lower_bound_mm",
-        [(1, 5.0, 5.0), (2, 5.0, 5.0), (3, 5.0, 5.0), (4, 8.0, 7.0)],
+        [(1, 5.0, 5.0), (2, 5.0, 5.0), (3, 5.0, 5.0), (4, 9.0, 9.0)],
     )
     def test_short_notch_is_bridged_and_a_long_one_ends_the_walk(
         self, notch_slices, expected_width_mm, expected_lower_bound_mm
@@ -911,13 +911,11 @@ class TestCoronalIsthmus:
 
         A notch of 1-3 slices is bridged, so the walk reaches the 5 mm distal
         isthmus; the fourth blank slice exhausts the budget and the walk keeps
-        only the 8 mm proximal box.
+        only the 9 mm proximal box.
 
         The distal box is an odd five voxels across, so the inscribed diameter
         agrees with the extent exactly and both the width and its lower bound
-        read 5 mm.  The proximal box is an even eight, where the inscribed
-        diameter is one voxel short by construction, so the extent wins the
-        width at 8 mm and the lower bound sits at 7 mm.
+        read 5 mm.  The odd nine-voxel proximal box reads 9 mm by both measures.
         """
         mask = _make_notched_corridor_phantom(notch_slices)
         analyzer = PedicleAnalyzer(mask)
@@ -967,7 +965,7 @@ class TestAxisWindowLength:
         assert span_slices * 0.4 >= PedicleAnalyzer.MIN_AXIS_WINDOW_MM
         # The isthmus itself is untouched by the extension.
         assert found["isthmus_j"] == 85
-        assert found["width_mm"] == pytest.approx(4.0, abs=0.2)
+        assert found["width_mm"] == pytest.approx(4.4, abs=0.2)
 
     def test_one_voxel_centroid_drift_does_not_tilt_the_axis(self):
         """A 1 mm stair in the middle of the corridor must not tilt the fit."""
@@ -1171,7 +1169,7 @@ class TestSubregionLabelPath:
         mask = sitk.GetImageFromArray(arr)
 
         pedicle = np.zeros((Z, Y, X), bool)
-        pedicle[0:5, 10:20, 34:40] = True   # corridor, on the z=0 and x=39 faces
+        pedicle[0:9, 10:20, 33:40] = True   # corridor, on the z=0 and x=39 faces
         pedicle[20:22, 30:33, 20:24] = True  # detached speck, 24 voxels
 
         analyzer = PedicleAnalyzer(mask, pedicle_mask=pedicle)
@@ -1182,11 +1180,11 @@ class TestSubregionLabelPath:
         assert found is not None
         # Corridor only — the speck is large enough to clear the voxel-count
         # guard on its own, so it is the component step that must drop it.
-        assert found["width_mm"] == pytest.approx(6.0)    # x 34..39
-        assert found["height_mm"] == pytest.approx(5.0)   # z 0..4
+        assert found["width_mm"] == pytest.approx(7.0)    # x 33..39
+        assert found["height_mm"] == pytest.approx(9.0)   # z 0..8
         assert found["isthmus_j"] == 15                   # middle of the tied y 11..18
         assert found["isthmus_window_j"] == (10, 19)
-        assert found["center_lps"] == pytest.approx(np.array([36.5, 15.0, 2.0]))
+        assert found["center_lps"] == pytest.approx(np.array([36.0, 15.0, 4.0]))
         assert found["axis_lps"] == pytest.approx(np.array([0.0, 1.0, 0.0]), abs=1e-6)
 
     def test_label_path_rejects_overtilted_pca_axis(self):
@@ -1260,19 +1258,21 @@ class TestInscribedWidth:
 
         assert edt_mm == pytest.approx(5.0)
 
-    def test_even_width_bar_under_reads_by_one_voxel_and_the_extent_wins(self):
-        """A four-voxel bar reads 3 mm on the EDT, so it is only the floor.
-
-        Erring short is the safe direction for a planner: the reported width
-        is ``max(extent, inscribed)``, so the 4 mm extent is what a four-voxel
-        bar is measured as, with 3 mm kept as the conservative lower bound.
-        """
+    def test_even_width_bar_under_reads_by_one_voxel(self):
+        """The voxel-centre EDT reads a four-voxel bar as 3 mm."""
         edt_mm = PedicleAnalyzer._inscribed_width_mm(self._bar(4), (1.0, 1.0))
-        extent_mm = 4.0
 
         assert edt_mm == pytest.approx(3.0)
-        assert max(extent_mm, edt_mm) == pytest.approx(4.0)
-        assert min(extent_mm, edt_mm) == pytest.approx(3.0)
+
+        mask = sitk.Image([50, 40, 30], sitk.sitkUInt8)
+        pedicle = np.zeros((30, 40, 50), dtype=bool)
+        pedicle[10:19, 10:24, 36:40] = True
+        found = PedicleAnalyzer(mask)._find_pedicle_from_label(
+            np.argwhere(pedicle), (25.0, 8.0, 14.0), "left"
+        )
+        assert found is not None
+        assert found["width_mm"] == pytest.approx(3.0)
+        assert found["width_lower_bound_mm"] == pytest.approx(3.0)
 
     def test_a_single_voxel_sliver_is_never_inflated(self):
         """The correction must not let a 1 mm sliver report as 2 mm."""
@@ -1470,17 +1470,17 @@ class TestWidthPlausibilityGate:
 
         result = analyzer.analyze_pedicle(vertebra)
 
-        assert result.left_pedicle_width == pytest.approx(2.0, abs=0.5)
+        assert result.left_pedicle_width == pytest.approx(3.0, abs=0.5)
         assert result.width_flags["left"] == "implausible"
         assert result.width_flags["right"] == "implausible"
         assert any(
-            "left pedicle width 2.0 mm outside the expected 5.0–22.0 mm"
+            "left pedicle width 3.0 mm outside the expected 5.0–22.0 mm"
             " — verify manually" == warning
             for warning in result.warnings
         )
 
     def test_thoracic_level_uses_the_thoracic_band(self):
-        """3.5-18.0 mm at T11, so the same 2 mm corridor is still implausible."""
+        """3.5-18.0 mm at T11, so the same 3 mm corridor is still implausible."""
         analyzer = PedicleAnalyzer(_make_narrow_corridor_phantom(label=33))  # T11
         result = analyzer.analyze_pedicle(analyzer.get_available_vertebrae()[0])
 
@@ -1500,7 +1500,7 @@ class TestWidthPlausibilityGate:
     def test_s1_is_not_gated(self):
         """S1's "pedicle" is the sacral ala; no thoracolumbar band applies.
 
-        The same 2 mm corridor that is flagged at L3 must pass unremarked when
+        The same 3 mm corridor that is flagged at L3 must pass unremarked when
         it is labelled S1, so the check is run end to end rather than only
         against the band table.
         """
@@ -1799,3 +1799,34 @@ class TestEndplateReferences:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+@pytest.mark.parametrize("method", ["subregion", "coronal"])
+def test_attached_transverse_process_does_not_inflate_inscribed_width(method):
+    mask = sitk.Image([64, 40, 30], sitk.sitkUInt8)
+    pedicle = np.zeros((30, 40, 64), dtype=bool)
+    pedicle[10:19, 10:24, 36:43] = True
+    pedicle[14, 10:24, 43:62] = True
+    voxels = np.argwhere(pedicle)
+    assert np.ptp(voxels[:, 2]) + 1 > 20
+
+    analyzer = PedicleAnalyzer(mask)
+    body_center = (25.0, 8.0, 14.0)
+    if method == "subregion":
+        found = analyzer._find_pedicle_from_label(voxels, body_center, "left")
+    else:
+        found = analyzer._find_pedicle_coronal(pedicle, body_center, (10, 18), "left")
+
+    assert found is not None
+    assert found["width_mm"] == pytest.approx(7.0, abs=1.2)
+    assert found["width_lower_bound_mm"] <= found["width_mm"]
+
+
+def test_inscribed_width_corrects_along_the_limiting_axis():
+    section = np.argwhere(np.ones((3, 25), dtype=bool))
+    assert PedicleAnalyzer._inscribed_width_mm(section, (2.0, 0.5)) == pytest.approx(6.0)
+
+
+def test_inscribed_width_uses_larger_spacing_at_a_boundary_tie():
+    section = np.argwhere(np.ones((3, 7), dtype=bool))
+    assert PedicleAnalyzer._inscribed_width_mm(section, (2.0, 1.0)) == pytest.approx(6.0)

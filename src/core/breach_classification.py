@@ -22,7 +22,7 @@ from typing import Sequence, Tuple
 import numpy as np
 
 from ..utils.constants import FACET_CONTACT_DISTANCE_MM
-from .screw_grading import ScrewGrader
+from .screw_grading import MAX_BATCH_SAMPLE_POINTS, ScrewGrader
 
 Point3 = Sequence[float]
 
@@ -97,20 +97,67 @@ def facet_violation_grade(
     if cephalad not in VERTEBRA_LABELS or not grader.has_label(cephalad):
         return _NO_CEPHALAD
 
-    entry_arr = np.asarray(entry, dtype=np.float64)
-    length = float(np.linalg.norm(np.asarray(target, dtype=np.float64) - entry_arr))
-    points = grader.cylinder_points(entry, target, diameter_mm)
-    proximal = points[np.linalg.norm(points - entry_arr, axis=1) <= PROXIMAL_FRACTION * length]
-    if proximal.size == 0:        # only reachable for a non-finite trajectory
-        return 0, "no facet contact"
+    grade = int(facet_violation_grades_batch(grader, entry, target, diameter_mm, label)[0])
+    descriptions = (
+        "no facet contact",
+        "screw abuts the cephalad facet",
+        "screw enters the cephalad facet (<1 mm)",
+        "screw penetrates the cephalad facet",
+    )
+    return grade, descriptions[grade]
 
-    d_out, d_in = grader.distances_at_points(proximal, cephalad)
-    entered = d_out == 0.0
-    if entered.any():
-        penetration = float(d_in[entered].max())
-        if penetration >= FACET_PENETRATION_MM:
-            return 3, "screw penetrates the cephalad facet"
-        return 2, "screw enters the cephalad facet (<1 mm)"
-    if float(d_out.min()) <= FACET_CONTACT_DISTANCE_MM:
-        return 1, "screw abuts the cephalad facet"
-    return 0, "no facet contact"
+
+def facet_violation_grades_batch(
+    grader: ScrewGrader,
+    entries: np.ndarray,
+    targets: np.ndarray,
+    diameter_mm: float,
+    label: int,
+) -> np.ndarray:
+    """Grade seated screws with the same sampler used for a single screw."""
+    from .pedicle_analyzer import VERTEBRA_LABELS
+
+    starts = np.asarray(entries, dtype=np.float64).reshape(-1, 3)
+    ends = np.asarray(targets, dtype=np.float64).reshape(-1, 3)
+    if starts.shape != ends.shape:
+        raise ValueError("entries and targets must have the same shape")
+    grades = np.zeros(len(starts), dtype=np.int8)
+    cephalad = int(label) + 1
+    if not len(starts) or cephalad not in VERTEBRA_LABELS or not grader.has_label(cephalad):
+        return grades
+
+    finite = np.isfinite(starts).all(axis=1) & np.isfinite(ends).all(axis=1)
+    if not finite.any() or not np.isfinite(diameter_mm):
+        return grades
+    starts, ends = starts[finite], ends[finite]
+    deltas = ends - starts
+    lengths = np.linalg.norm(deltas, axis=1)
+    valid_rows = np.flatnonzero(finite)
+    # The scalar cylinder has its own rounded station count per screw. A
+    # common spacing based on the longest screw would change the facet grade.
+    steps = np.maximum(1, np.rint(lengths / grader._step).astype(int))
+    stations = np.arange(int(np.ceil(PROXIMAL_FRACTION * steps.max())) + 1)
+    directions = np.zeros_like(deltas)
+    moving = lengths > 1e-12
+    directions[moving] = deltas[moving] / lengths[moving, None]
+    offsets = grader._batch_radial_offsets(directions, float(diameter_mm) / 2)
+    offsets = np.concatenate((np.zeros((len(starts), 1, 3)), offsets), axis=1)
+    chunk = max(1, MAX_BATCH_SAMPLE_POINTS // (len(stations) * offsets.shape[1]))
+    for lo in range(0, len(starts), chunk):
+        rows = slice(lo, lo + chunk)
+        fractions = stations[None, :] / steps[rows, None]
+        centres = starts[rows, None, :] + deltas[rows, None, :] * fractions[..., None]
+        points = centres[:, :, None, :] + offsets[rows, None, :, :]
+        proximal = (np.linalg.norm(points - starts[rows, None, None, :], axis=-1)
+                    <= PROXIMAL_FRACTION * lengths[rows, None, None] + 1e-9)
+        proximal &= fractions[..., None] <= 1.0
+        d_out, d_in = grader.distances_at_points(points[proximal], cephalad)
+        entered = d_out == 0.0
+        sample_grades = np.where(
+            entered, np.where(d_in >= FACET_PENETRATION_MM, 3, 2),
+            d_out <= FACET_CONTACT_DISTANCE_MM,
+        )
+        block = np.zeros(proximal.shape, dtype=np.int8)
+        block[proximal] = sample_grades
+        grades[valid_rows[rows]] = block.max(axis=(1, 2))
+    return grades

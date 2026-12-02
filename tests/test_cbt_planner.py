@@ -433,3 +433,20 @@ def test_plan_all_traditional_trajectory_is_labelled_traditional():
     assert screws
     for screw in screws:
         assert screw.metrics["trajectory_type"] == "traditional"
+
+
+def test_traditional_lumbar_divergence_rule_exempts_cbt():
+    from src.core.auto_screw_planner import AutoScrewPlanner
+    from tests.test_auto_screw_planner import _make_analysis, _make_bone_cylinder
+
+    ct, mask, analysis = _setup()
+    cbt = AutoScrewPlanner(ct, mask, config=PlannerConfig(trajectory="cbt"))
+    cbt_screws = cbt.plan_all([analysis])
+    assert {s.side for s in cbt_screws} == {"left", "right"}
+    assert all(s.convergence_angle < 0.0 for s in cbt_screws)
+
+    ct, mask = _make_bone_cylinder(label=LABEL)
+    traditional = AutoScrewPlanner(ct, mask, config=PlannerConfig(trajectory="traditional"))
+    screws = traditional.plan_all([_make_analysis(label=LABEL, name="L4")])
+    assert {s.side for s in screws} == {"left", "right"}
+    assert all(s.convergence_angle >= 0.0 for s in screws)

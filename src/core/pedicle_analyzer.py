@@ -865,6 +865,8 @@ class PedicleAnalyzer:
         found: Dict[str, object],
     ) -> None:
         """Copy one ``_find_pedicle_*`` record onto *result* for *side*."""
+        if "legacy_width_mm" in found:
+            result.legacy_pedicle_widths[side] = float(found["legacy_width_mm"])
         if side == "left":
             result.left_pedicle_center = found["center_lps"]
             result.left_pedicle_axis = found["axis_lps"]
@@ -1019,8 +1021,8 @@ class PedicleAnalyzer:
                 ]
             )
         )
-        width_edt_mm = self._inscribed_width_mm(coords[:, [0, 2]], (sz, sx))
-        width_mm = max(width_extent_mm, width_edt_mm)
+        width_edt_mm, legacy_edt_mm = self._inscribed_widths_mm(coords[:, [0, 2]], (sz, sx))
+        width_mm = width_edt_mm
         width_lower_bound_mm = min(width_extent_mm, width_edt_mm)
         center = self._continuous_ijk_to_lps(
             float(coords[:, 2].mean()),
@@ -1044,6 +1046,7 @@ class PedicleAnalyzer:
             "axis_lps": axis,
             "width_mm": width_mm,
             "width_lower_bound_mm": width_lower_bound_mm,
+            "legacy_width_mm": max(width_extent_mm, legacy_edt_mm),
             "height_mm": height_mm,
             "isthmus_j": isthmus_j,
             "inferior_medial_lps": self._inferior_medial_corner_lps(
@@ -1180,9 +1183,16 @@ class PedicleAnalyzer:
                 if side == "left"
                 else result.right_pedicle_width
             )
-            if lo <= width <= hi:
+            legacy_width = result.legacy_pedicle_widths.get(side, width)
+            plausible = lo <= width <= hi
+            legacy_plausible = lo <= legacy_width <= hi
+            if plausible and legacy_plausible:
                 continue
             second = self._axial_recheck_width(binary, result, side)
+            if not legacy_plausible and second is not None and lo <= second <= hi:
+                result.legacy_pedicle_widths[side] = second
+            if plausible:
+                continue
             if second is not None and lo <= second <= hi:
                 logger.info(
                     "%s: %s pedicle width %.1f mm re-measured axially as %.1f mm",
@@ -1219,21 +1229,15 @@ class PedicleAnalyzer:
         coords_zx: np.ndarray,
         sampling: Tuple[float, float],
     ) -> float:
-        """The largest inscribed diameter of one cross-section, in mm.
+        """The largest inscribed diameter of one cross-section, in mm."""
+        return PedicleAnalyzer._inscribed_widths_mm(coords_zx, sampling)[0]
 
-        This is a conservative *floor* under the reported width, never a
-        rescue.  After the one-voxel correction below, twice the largest
-        inscribed radius less one in-plane voxel can never exceed the isthmus
-        slice's own x-extent, so ``max(extent, this)`` is the extent on every
-        cross-section wider than it is tall; the inscribed diameter only speaks
-        up on a section whose bounding box is narrower than the corridor
-        genuinely inside it.  The max is moreover taken against the *median*
-        extent over the isthmus slice and its two neighbours, not against the
-        isthmus slice's own extent, so the EDT term can win only where the
-        isthmus slice is the widest of the three.  What stops a 7 mm pedicle
-        being reported as 1.6 mm is that neighbourhood median, together with
-        the per-slice area and width floors and the continuity tracking that
-        keeps the walk on the real corridor.
+    @staticmethod
+    def _inscribed_widths_mm(
+        coords_zx: np.ndarray,
+        sampling: Tuple[float, float],
+    ) -> Tuple[float, float]:
+        """The largest inscribed diameter of one cross-section, in mm.
 
         ``coords_zx`` are the component's ``(z, x)`` voxel indices and
         ``sampling`` their ``(sz, sx)`` spacing.  The component is rasterised
@@ -1245,17 +1249,39 @@ class PedicleAnalyzer:
         # voxel rather than to the boundary it shares with the foreground, so
         # twice the largest radius over-reads by one voxel.  Subtracting one
         # in-plane voxel makes an odd-voxel width exact and leaves an
-        # even-voxel width one voxel short -- the safe direction to err in for
-        # a planner, and harmless here because the reported width is
-        # max(extent, this) and the extent still wins on regular sections.
+        # even-voxel width one voxel short.
         lo = coords_zx.min(axis=0)
         local = coords_zx - lo
         section = np.zeros(
             tuple(int(n) + 2 for n in local.max(axis=0) + 1), dtype=bool
         )
         section[local[:, 0] + 1, local[:, 1] + 1] = True
+        if sampling[0] == sampling[1]:
+            distances = ndi.distance_transform_edt(section, sampling=sampling)
+            width = max(0.0, 2.0 * float(distances.max()) - sampling[1])
+            return width, width
         distances = ndi.distance_transform_edt(section, sampling=sampling)
-        return max(0.0, 2.0 * float(distances.max()) - sampling[1])
+        radius = float(distances.max())
+        peaks = np.argwhere(distances == radius)
+
+        # The nearest-feature transform reports only one background voxel.
+        # Inspect the equal-distance shell so a tie cannot hide the coarser axis.
+        sz, sx = sampling
+        z_limit = int(np.ceil(radius / sz))
+        dz = np.arange(-z_limit, z_limit + 1)
+        dx = np.rint(np.sqrt(np.maximum(0.0, radius**2 - (dz * sz)**2)) / sx).astype(int)
+        on_shell = np.isclose(np.hypot(dz * sz, dx * sx), radius, rtol=0.0, atol=1e-9)
+        offsets = np.column_stack((np.tile(dz[on_shell], 2), np.r_[dx[on_shell], -dx[on_shell]]))
+        neighbours = peaks[:, None, :] + offsets[None, :, :]
+        valid = ((neighbours >= 0) & (neighbours < section.shape)).all(axis=2)
+        background = np.zeros(valid.shape, dtype=bool)
+        background[valid] = ~section[tuple(neighbours[valid].T)]
+        physical_offsets = np.abs(offsets * sampling)
+        limiting = physical_offsets >= physical_offsets.max(axis=1, keepdims=True) - 1e-9
+        limiting_axes = limiting[background.any(axis=0)].any(axis=0)
+        correction = max(spacing for spacing, used in zip(sampling, limiting_axes, strict=True)
+                         if used)
+        return max(0.0, 2.0 * radius - correction), max(0.0, 2.0 * radius - sx)
 
     @staticmethod
     def _track_candidate(
@@ -1448,8 +1474,8 @@ class PedicleAnalyzer:
                 ]
             )
         )
-        width_edt_mm = self._inscribed_width_mm(coords, (sz, sx))
-        width_mm = max(width_extent_mm, width_edt_mm)
+        width_edt_mm, legacy_edt_mm = self._inscribed_widths_mm(coords, (sz, sx))
+        width_mm = width_edt_mm
         width_lower_bound_mm = min(width_extent_mm, width_edt_mm)
         center = self._continuous_ijk_to_lps(
             float(coords[:, 1].mean()),
@@ -1486,6 +1512,7 @@ class PedicleAnalyzer:
             "axis_lps": axis,
             "width_mm": width_mm,
             "width_lower_bound_mm": width_lower_bound_mm,
+            "legacy_width_mm": max(width_extent_mm, legacy_edt_mm),
             "height_mm": height_mm,
             "isthmus_j": int(isthmus_j),
             "inferior_medial_lps": self._inferior_medial_corner_lps(

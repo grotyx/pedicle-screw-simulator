@@ -88,6 +88,7 @@ def _known_warnings():
         "Breach distance 1.2 mm (grade B)",
         "Cortical clearance 0.5 mm below 1 mm",
         "Facet violation grade 2: facet joint violated",
+        "Convergence window relaxed: S1 18.0° outside 20–35° — verify on CT",
         "Estimated breach 1.2 mm — verify on CT.",
     ]
     image = [

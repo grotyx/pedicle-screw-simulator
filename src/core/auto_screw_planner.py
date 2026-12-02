@@ -19,12 +19,14 @@ Key directions:
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from dataclasses import dataclass, field, replace
+from itertools import chain
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 
 import numpy as np
 import SimpleITK as sitk
 
+from . import trajectory_optimizer
 from .bone_quality import assess_bone_quality, surface_hu_metric_items
 from .breach_classification import facet_violation_grade, heary_direction, medial_breach_warning
 from .cbt_planner import plan_cbt_screws
@@ -37,6 +39,7 @@ from .pedicle_analyzer import (
     NO_REFERENCE_AIM_LEGACY,
     NO_REFERENCE_AIM_OPTIMIZER,
     VERTEBRA_LABELS,
+    PedicleAnalyzer,
     endplate_fit_warning,
     endplate_neighbour_reference_warning,
     endplate_no_reference_warning,
@@ -48,6 +51,13 @@ from .screw_grading import ENTRY_ZONE_MM, ScrewGrader, resample_mask_to_ct
 from .trajectory_optimizer import (
     Candidate,
     RunProgress,
+    convergence_in_window,
+    convergence_window_relaxed_warning,
+    facet_fallback_priority,
+    l5_length_target,
+    length_target_key,
+    level_convergence_window,
+    nonnegative_convergence_window,
     optimize_construct,
     optimize_screw,
 )
@@ -56,6 +66,8 @@ from .vertebra import PedicleAnalysisResult, Vertebra, aiming_endplate_normal
 logger = logging.getLogger(__name__)
 
 # Sacrum label -- not suitable for pedicle screw planning.
+LEGACY_WIDTH_RECHECK_WARNING = "Prior pedicle width judgement used for planning — verify on CT"
+
 _SACRUM_LABEL = 25
 
 #: Warning attached to a screw the optimiser could not solve.
@@ -336,6 +348,8 @@ class AutoScrewPlanner:
         self,
         analysis: PedicleAnalysisResult,
         side: str,
+        *,
+        allow_facet_fallback: bool = True,
     ) -> Tuple[Optional[PlannedScrew], Optional[str]]:
         """:meth:`plan_screw` plus why it gave up, for the caller to report.
 
@@ -343,6 +357,124 @@ class AutoScrewPlanner:
         ``None`` when it was excluded on purpose (the sacrum) -- the difference
         between a construct the surgeon is missing and one they did not ask for.
         """
+        label = analysis.vertebra.label
+        window = level_convergence_window(label, self.config)
+        legacy_width = self._legacy_width_analysis(analysis, side)
+        facet_fallback: List[PlannedScrew] = []
+        uncontained_fallback: List[PlannedScrew] = []
+        rejections: set[str] = set()
+        reason = None
+        sizings = (analysis,) if legacy_width is None else (analysis, legacy_width)
+        can_sweep = (
+            label in trajectory_optimizer.LUMBOSACRAL_LABELS
+            and analysis.vertebral_body_center is not None
+            and self._get_side_data(analysis, side)[0] is not None
+        )
+        if window is not None and window[0] <= window[1]:
+            for sizing in sizings:
+                for body_centered in (False, True) if can_sweep else (False,):
+                    planned, _ = self._plan_legacy_screw(
+                        analysis, side, window, sizing=sizing, facet_fallback=facet_fallback,
+                        rejections=rejections, body_centered=body_centered,
+                        uncontained_fallback=uncontained_fallback,
+                    )
+                    if planned is not None:
+                        return planned, None
+
+        relaxed_window = nonnegative_convergence_window(self.config)
+        stages = (False, True) if can_sweep and relaxed_window != window else (False,)
+        for sizing in sizings:
+            relaxed_plan = None
+            for body_centered in stages:
+                planned, failure = self._plan_legacy_screw(
+                    analysis, side, sizing=sizing, facet_fallback=facet_fallback,
+                    rejections=rejections, body_centered=body_centered,
+                    uncontained_fallback=uncontained_fallback,
+                )
+                reason = reason or failure
+                if planned is None:
+                    continue
+                if window is None or convergence_in_window(planned.convergence_angle, window):
+                    return planned, None
+                if relaxed_plan is None:
+                    relaxed_plan = planned
+            if relaxed_plan is not None:
+                self._warn_relaxed_window(relaxed_plan, label, window)
+                return relaxed_plan, None
+
+        if allow_facet_fallback and trajectory_optimizer.FACET_FALLBACK_KEEP and facet_fallback:
+            planned = facet_fallback[0]
+            self._warn_relaxed_window(planned, label, window)
+            return planned, None
+        if uncontained_fallback:
+            planned = uncontained_fallback[0]
+            grade = int(planned.metrics["facet_grade"])
+            if grade < 2 or (allow_facet_fallback and trajectory_optimizer.FACET_FALLBACK_KEEP):
+                self._warn_relaxed_window(planned, label, window)
+                return planned, None
+        if facet_fallback:
+            return None, f"no {side} catalogue screw avoids cephalad facet violation"
+        if trajectory_optimizer.NO_CONVERGING_TRAJECTORY in rejections:
+            return None, trajectory_optimizer.NO_CONVERGING_TRAJECTORY
+        return None, reason
+
+    @staticmethod
+    def _planned_facet_priority(
+        planned: PlannedScrew, window: Optional[Tuple[float, float]],
+    ) -> Tuple[int, bool]:
+        return facet_fallback_priority(
+            int(planned.metrics["facet_grade"]), planned.convergence_angle, window
+        )
+
+    @classmethod
+    def _legacy_facet_key(
+        cls, planned: PlannedScrew, window: Optional[Tuple[float, float]],
+    ) -> Tuple[int, bool, float, float, float]:
+        return (
+            *cls._planned_facet_priority(planned, window),
+            planned.breach_mm, -planned.mean_bone_density, -planned.length_mm,
+        )
+
+    @staticmethod
+    def _warn_relaxed_window(
+        planned: PlannedScrew, label: int, window: Optional[Tuple[float, float]],
+    ) -> None:
+        if window is not None and not convergence_in_window(planned.convergence_angle, window):
+            planned.warnings.append(
+                convergence_window_relaxed_warning(label, planned.convergence_angle, window)
+            )
+
+    def _legacy_width_analysis(
+        self, analysis: PedicleAnalysisResult, side: str,
+    ) -> Optional[PedicleAnalysisResult]:
+        width = analysis.legacy_pedicle_widths.get(side)
+        if width is None:
+            return None
+        band = PedicleAnalyzer._width_range_for(analysis.vertebra.name)
+        legacy_uncertain = band is not None and not band[0] <= width <= band[1]
+        legacy_narrow = legacy_uncertain or width < self.config.narrow_pedicle_mm
+        if (legacy_uncertain == self._is_width_uncertain(analysis, side)
+                and legacy_narrow == self._is_narrow_side(analysis, side)):
+            return None
+        flags = dict(analysis.width_flags)
+        flags.pop(side, None)
+        if legacy_uncertain:
+            flags[side] = "implausible"
+        return replace(analysis, width_flags=flags, **{f"{side}_pedicle_width": width})
+
+    def _plan_legacy_screw(
+        self,
+        analysis: PedicleAnalysisResult,
+        side: str,
+        convergence_window: Optional[Tuple[float, float]] = None,
+        *,
+        sizing: PedicleAnalysisResult,
+        facet_fallback: List[PlannedScrew],
+        uncontained_fallback: List[PlannedScrew],
+        rejections: set[str],
+        body_centered: bool = False,
+    ) -> Tuple[Optional[PlannedScrew], Optional[str]]:
+        """Validate the legacy candidates at each diameter before stepping down."""
         if side not in ("left", "right"):
             raise ValueError(f"side must be 'left' or 'right', got {side!r}")
 
@@ -390,15 +522,16 @@ class AutoScrewPlanner:
         # 1. Determine optimal screw diameter.  A width is never a reason to
         #    drop the side: a narrow pedicle takes the smallest implant.
         uncertain = self._is_width_uncertain(analysis, side)
-        narrow = self._is_narrow_side(analysis, side)
+        narrow = self._is_narrow_side(sizing, side)
         if uncertain:
-            # The number is not a finding about the patient, so the warning may
-            # not present it as one.
             warnings.append(WIDTH_UNCERTAIN_SCREW_WARNING)
-        diameter = (
+        if sizing is not analysis:
+            warnings.append(LEGACY_WIDTH_RECHECK_WARNING)
+        _, _, sizing_width = self._get_side_data(sizing, side)
+        initial_diameter = (
             self.MIN_SCREW_DIAMETER
             if narrow
-            else self._compute_diameter(pedicle_width, vertebra.name)
+            else self._compute_diameter(sizing_width, vertebra.name)
         )
 
         # 2. Orient pedicle axis so it points posteriorly (+Y in LPS).
@@ -422,134 +555,153 @@ class AutoScrewPlanner:
             logger.info("Entry point search failed for %s %s", vertebra.name, side)
             return None, f"no {side} entry point on the posterior surface"
 
-        # 4. Find target point in anterior vertebral body.
-        target = self._find_best_target(
-            entry,
-            oriented_axis,
-            body_center,
-            vertebra.label,
-            diameter,
-            endplate_normal,
-        )
-        if target is None:
-            logger.info("Target point search failed for %s %s", vertebra.name, side)
+        label = vertebra.label
+        length_target = l5_length_target(
+            self._grader, body_center, analysis.left_pedicle_width,
+            analysis.right_pedicle_width, isthmus=pedicle_center,
+        ) if label == 27 else None
+        diameter = initial_diameter
+        level_window = level_convergence_window(label, self.config)
+        saw_target = False
+        avoided_facet = False
+        failure = None
+        while diameter is not None:
+            for head, tip, shift in self._legacy_entry_targets(
+                entry, oriented_axis, pedicle_center, body_center, label, side, diameter,
+                endplate_normal, convergence_window, narrow, body_centered,
+            ):
+                saw_target = True
+                grade, _ = self._evaluate_gertzbein_grade(head, tip, diameter, label)
+                if not narrow and not self._legacy_breach_accepted(
+                    grade, head, tip, diameter, label, side
+                ):
+                    continue
+
+                for seated_head, seated_tip, facet_grade in self._legacy_seated_options(
+                    head, tip, diameter, label, side, length_target,
+                ):
+                    angle = self._compute_convergence_angle(seated_head, seated_tip, side)
+                    if convergence_window is not None and not convergence_in_window(
+                        angle, convergence_window
+                    ):
+                        continue
+
+                    notes = list(warnings)
+                    if shift:
+                        notes.append(
+                            f"Entry moved {shift:.0f} mm laterally to protect the medial wall"
+                        )
+                    if diameter < initial_diameter:
+                        if avoided_facet:
+                            cause = ("to avoid cephalad facet violation" if facet_grade < 2
+                                     else "after comparing facet fallback trajectories")
+                        else:
+                            cause = "for cortical containment"
+                        notes.append(
+                            f"Diameter reduced from {initial_diameter:.1f} to {diameter:.1f} mm {cause}"
+                        )
+                    planned = self._finalise_screw(
+                        vertebra, side, seated_head, seated_tip, diameter, pedicle_center,
+                        body_center, notes, pedicle_width,
+                        upper_endplate_normal=aiming_endplate_normal(analysis),
+                        narrow=narrow, width_uncertain=uncertain,
+                        endplate_reference=analysis.endplate_reference,
+                        endplate_reference_levels=analysis.endplate_reference_levels,
+                    )
+                    failure = self._legacy_narrow_failure(planned, side, narrow, uncertain)
+                    if failure is not None and not self.config.place_uncontained_narrow:
+                        continue
+                    if label in trajectory_optimizer.LUMBOSACRAL_LABELS and angle < 0.0:
+                        rejections.add(trajectory_optimizer.NO_CONVERGING_TRAJECTORY)
+                        continue
+                    if failure is not None:
+                        planned.warnings.append(UNCONTAINED_NARROW_WARNING)
+                        if not uncontained_fallback or self._planned_facet_priority(
+                            planned, level_window
+                        ) < self._planned_facet_priority(uncontained_fallback[0], level_window):
+                            uncontained_fallback[:] = [planned]
+                        continue
+                    if facet_grade >= 2:
+                        avoided_facet = True
+                        rejections.add("facet")
+                        if not facet_fallback or self._legacy_facet_key(
+                            planned, level_window
+                        ) < self._legacy_facet_key(facet_fallback[0], level_window):
+                            facet_fallback[:] = [planned]
+                        continue
+                    return planned, None
+            diameter = None if narrow else self._next_smaller_diameter(diameter)
+
+        if failure is not None:
+            return None, failure
+        if not saw_target:
             return None, f"no {side} target point in the vertebral body"
+        return None, f"no contained {side} screw diameter in the catalogue"
 
-        # 4b. A narrow side is already on the smallest implant, so the
-        #     diameter step-down below cannot help it.  Slide the entry
-        #     laterally instead and keep whichever trajectory leaves the least
-        #     screw in the canal.  Whether an uncontained result is placed at
-        #     all is decided after grading (see place_uncontained_narrow).
-        if narrow:
-            entry, target, lateral_shift = self._least_medial_entry(
-                side,
-                entry,
-                target,
-                oriented_axis,
-                pedicle_center,
-                body_center,
-                vertebra.label,
-                diameter,
-                endplate_normal,
+    def _legacy_entry_targets(
+        self, entry: np.ndarray, axis: np.ndarray, pedicle_center: np.ndarray,
+        body_center: np.ndarray, label: int, side: str, diameter: float,
+        endplate_normal: Optional[np.ndarray], window: Optional[Tuple[float, float]],
+        narrow: bool, body_centered: bool,
+    ) -> Iterator[Tuple[np.ndarray, np.ndarray, float]]:
+        """Yield the old preferred ray, followed by the remaining validated directions."""
+        preferred = None
+        if not body_centered:
+            target = self._find_best_target(
+                entry, axis, body_center, label, diameter, endplate_normal, window
             )
-            if lateral_shift > 0.0:
-                warnings.append(
-                    f"Entry moved {lateral_shift:.0f} mm laterally to protect "
-                    f"the medial wall"
+            if target is not None:
+                preferred = (
+                    self._least_medial_entry(
+                        side, entry, target, axis, pedicle_center, body_center, label,
+                        diameter, endplate_normal, window,
+                    ) if narrow else (entry, target, 0.0)
                 )
+                yield preferred
 
-        # 5. Enforce length constraints.
-        length = float(np.linalg.norm(target - entry))
-        if length < self.MIN_SCREW_LENGTH:
-            logger.info(
-                "Rejecting short trajectory for %s %s: %.1f mm",
-                vertebra.name,
-                side,
-                length,
-            )
-            return None, (
-                f"{side} corridor is {length:.1f} mm, shorter than the "
-                f"{self.MIN_SCREW_LENGTH:.0f} mm minimum implant"
-            )
+        entries = [(entry, 0.0)]
+        lateral = self._lateral_direction(axis, side) if narrow else None
+        if lateral is not None:
+            for shift in self.NARROW_LATERAL_SHIFTS_MM:
+                if shift > 0.0:
+                    shifted = self._find_entry_point(pedicle_center + lateral * shift, axis, label)
+                    if shifted is not None:
+                        entries.append((shifted, shift))
 
-        if length > self.MAX_SCREW_LENGTH:
-            direction = target - entry
-            direction /= np.linalg.norm(direction)
-            target = entry + direction * self.MAX_SCREW_LENGTH
-            length = self.MAX_SCREW_LENGTH
+        for head, shift in entries:
+            for target in self._legacy_ranked_targets(
+                head, axis, body_center, label, diameter, endplate_normal, window,
+                body_centered=body_centered,
+            ):
+                if (preferred is not None and np.array_equal(head, preferred[0])
+                        and np.array_equal(target, preferred[1])):
+                    continue
+                yield head, target, shift
 
-        initial_diameter = diameter
-        grade, breach_dist = self._evaluate_gertzbein_grade(
-            entry,
-            target,
-            diameter,
-            vertebra.label,
-        )
-        # A narrow side has nothing to step down to -- it is already on the
-        # smallest implant -- and stepping down would only shrink the screw
-        # without buying containment, so it is graded as it stands and the
-        # containment gate after _finalise_screw decides whether it is placed.
-        while not narrow and not self._legacy_breach_accepted(
-            grade, entry, target, diameter, vertebra.label, side
-        ):
-            smaller = self._next_smaller_diameter(diameter)
-            if smaller is None:
-                logger.info(
-                    "No contained screw diameter for %s %s",
-                    vertebra.name,
-                    side,
-                )
-                return None, f"no contained {side} screw diameter in the catalogue"
-            diameter = smaller
-            candidate = self._find_best_target(
-                entry,
-                oriented_axis,
-                body_center,
-                vertebra.label,
-                diameter,
-                endplate_normal,
-            )
-            if candidate is None:
-                return None, f"no {side} target point at the reduced diameter"
-            target = candidate
-            length = float(np.linalg.norm(target - entry))
-            grade, breach_dist = self._evaluate_gertzbein_grade(
-                entry,
-                target,
-                diameter,
-                vertebra.label,
-            )
-        if diameter < initial_diameter:
-            warnings.append(
-                f"Diameter reduced from {initial_diameter:.1f} to "
-                f"{diameter:.1f} mm for cortical containment"
-            )
+    def _legacy_seated_options(
+        self, head: np.ndarray, tip: np.ndarray, diameter: float, label: int, side: str,
+        length_target: Optional[Callable[[np.ndarray, np.ndarray], Optional[float]]],
+    ) -> Iterator[Tuple[np.ndarray, np.ndarray, int]]:
+        preferred = self._seat_head_and_extend(head, tip, diameter, label, side)
+        alternate = self._seating_options(head, tip, diameter, label, side)
+        seen = set()
+        for start, end in chain((preferred,), alternate):
+            if length_target is not None:
+                end = self._retarget_l5_length(start, end, diameter, side, length_target)
+            key = tuple(np.concatenate((start, end)))
+            if key in seen:
+                continue
+            seen.add(key)
+            grade, _ = facet_violation_grade(self._grader, start, end, diameter, label)
+            yield start, end, grade
+            if grade >= 2:
+                for shorter_head, shorter_tip in self._shorter_seated_options(start, end, diameter, label, side):
+                    grade, _ = facet_violation_grade(self._grader, shorter_head, shorter_tip, diameter, label)
+                    yield shorter_head, shorter_tip, grade
 
-        # 6. Head on the dorsal cortex, tip at the anterior margin -- the same
-        #    rule the optimiser applies, so a fallback screw is not the short,
-        #    buried one the optimiser was changed to stop producing. Applied
-        #    only when the result is no less safe than the validated screw
-        #    above.
-        entry, target = self._seat_head_and_extend(
-            entry, target, diameter, vertebra.label, side
-        )
-
-        planned = self._finalise_screw(
-            vertebra,
-            side,
-            entry,
-            target,
-            diameter,
-            pedicle_center,
-            body_center,
-            warnings,
-            pedicle_width,
-            upper_endplate_normal=aiming_endplate_normal(analysis),
-            narrow=narrow,
-            width_uncertain=uncertain,
-            endplate_reference=analysis.endplate_reference,
-            endplate_reference_levels=analysis.endplate_reference_levels,
-        )
+    def _legacy_narrow_failure(
+        self, planned: PlannedScrew, side: str, narrow: bool, uncertain: bool,
+    ) -> Optional[str]:
         # Judged on the final graded screw by the optimiser's narrow rule
         # (trajectory_optimizer.score_candidates): no medial or craniocaudal
         # breach, and a lateral (in-out-in) breach within the accepted grade.
@@ -570,16 +722,57 @@ class AutoScrewPlanner:
             if not self.config.place_uncontained_narrow:
                 logger.info(
                     "Not placing uncontained narrow %s %s (grade %s, %s)",
-                    vertebra.name, side, planned.gertzbein_grade, ", ".join(failures),
+                    planned.vertebra_name, side, planned.gertzbein_grade, ", ".join(failures),
                 )
-                kind = "uncertain-width" if uncertain else "narrow"
-                return None, (
-                    f"{kind} {side} pedicle: no contained trajectory (grade "
-                    f"{planned.gertzbein_grade}, {', '.join(failures)}) "
-                    "— not placed"
-                )
-            planned.warnings.append(UNCONTAINED_NARROW_WARNING)
-        return planned, None
+            kind = "uncertain-width" if uncertain else "narrow"
+            return (
+                f"{kind} {side} pedicle: no contained trajectory (grade "
+                f"{planned.gertzbein_grade}, {', '.join(failures)}) "
+                "— not placed"
+            )
+        return None
+
+    def _retarget_l5_length(
+        self,
+        entry: np.ndarray,
+        target: np.ndarray,
+        diameter: float,
+        side: str,
+        measure: Callable[[np.ndarray, np.ndarray], Optional[float]],
+    ) -> np.ndarray:
+        """Choose a catalogue length on the final ray while preserving its safety."""
+        direction = (target - entry) / np.linalg.norm(target - entry)
+        desired = measure(entry, direction)
+        if desired is None:
+            return target
+        longest = self._longest_length_from(entry, direction, 27)
+        if longest is None:
+            return target
+
+        baseline = self._medial_breach_key(entry, target, diameter, 27, side)
+        fitting = (size for size in self.config.implant_lengths_mm if size <= longest + 1e-9)
+        for size in sorted(fitting, key=lambda size: length_target_key(size, desired)):
+            tip = entry + direction * size
+            if (self._medial_breach_key(entry, tip, diameter, 27, side) <= baseline
+                    and facet_violation_grade(self._grader, entry, tip, diameter, 27)[0] < 2):
+                return tip
+        return target
+
+    def _shorter_seated_options(
+        self, entry: np.ndarray, target: np.ndarray, diameter: float, label: int, side: str,
+    ) -> Iterator[Tuple[np.ndarray, np.ndarray]]:
+        """Recheck shorter catalogue lengths on this validated ray."""
+        length = float(np.linalg.norm(target - entry))
+        direction = (target - entry) / length
+        longest = self._longest_length_from(entry, direction, label)
+        cap = length if longest is None else min(longest, length)
+        baseline = self._medial_breach_key(entry, target, diameter, label, side)
+        for size in sorted(self.config.implant_lengths_mm, reverse=True):
+            if size > cap + 1e-9 or size >= length - 1e-9:
+                continue
+            tip = entry + direction * size
+            if self._medial_breach_key(entry, tip, diameter, label, side) <= baseline:
+                yield entry, tip
 
     def _longest_length_from(
         self,
@@ -650,6 +843,13 @@ class AutoScrewPlanner:
         validated screw is returned unchanged: a legacy screw is never made
         less safe in order to make it longer or move its head.
         """
+        return next(self._seating_options(entry, target, diameter, vertebra_label, side))
+
+    def _seating_options(
+        self, entry: np.ndarray, target: np.ndarray, diameter: float, vertebra_label: int,
+        side: str,
+    ) -> Iterator[Tuple[np.ndarray, np.ndarray]]:
+        """Yield both validated head positions and the original validated screw."""
         from .trajectory_optimizer import dorsal_approach_clear, seat_on_cortex
 
         entry = np.asarray(entry, dtype=np.float64)
@@ -657,7 +857,8 @@ class AutoScrewPlanner:
         axis = target - entry
         norm = float(np.linalg.norm(axis))
         if norm <= 1e-9:
-            return entry, target
+            yield entry, target
+            return
         direction = axis / norm
         label = int(vertebra_label)
 
@@ -681,9 +882,9 @@ class AutoScrewPlanner:
                 continue
             tip = head + direction * length
             if self._medial_breach_key(head, tip, diameter, label, side) <= base_key:
-                return head, tip
+                yield head, tip
 
-        return entry, target
+        yield entry, target
 
     def _least_medial_entry(
         self,
@@ -696,6 +897,7 @@ class AutoScrewPlanner:
         vertebra_label: int,
         diameter: float,
         endplate_normal: Optional[np.ndarray],
+        convergence_window: Optional[Tuple[float, float]] = None,
     ) -> Tuple[np.ndarray, np.ndarray, float]:
         """The narrow policy's lateral slide: ``(entry, target, shift_mm)``.
 
@@ -737,6 +939,7 @@ class AutoScrewPlanner:
                 vertebra_label,
                 diameter,
                 endplate_normal,
+                convergence_window,
             )
             if shifted_target is None:
                 continue
@@ -1068,6 +1271,8 @@ class AutoScrewPlanner:
         self.last_run_cancelled = False
         self.skipped_sides = []
 
+        # CBT diverges laterally by design. The no-divergence rule applies
+        # only to traditional lumbosacral trajectories.
         if self.config.trajectory == "cbt":
             planned_levels = sum(
                 1 for a in analyses if a.vertebra.label != _SACRUM_LABEL
@@ -1144,6 +1349,8 @@ class AutoScrewPlanner:
         keys: Dict[Tuple[int, str], Tuple[str, str]] = {}
         construct_levels: Dict[Tuple[str, str], int] = {}
         visited: List[Tuple[PedicleAnalysisResult, str]] = []
+        rejections_by_side: Dict[Tuple[int, str], set[str]] = {}
+        sizing_by_key: Dict[Tuple[str, str], PedicleAnalysisResult] = {}
 
         # `optimize_screw` otherwise builds itself an AutoScrewPlanner per
         # pedicle, each copying the whole CT and mask.  Ours is interchangeable
@@ -1165,17 +1372,43 @@ class AutoScrewPlanner:
                 if vertebra.label == _SACRUM_LABEL or not analysis.success:
                     continue    # the legacy fallback rejects these anyway
                 key = self._construct_key(vertebra, side, per_screw)
-                try:
-                    candidates = optimize_screw(
-                        self._grader,
-                        analysis,
-                        side,
-                        self.config,
-                        self.config.weights,
-                        top_k=_CONSTRUCT_TOP_K,
-                        planner=reusable,
-                        narrow=self._is_narrow_side(analysis, side),
+                rejections: set[str] = set()
+                rejections_by_side[vertebra.label, side] = rejections
+
+                def search(
+                    sizing: PedicleAnalysisResult, side: str, rejections: set[str],
+                ) -> List[Candidate]:
+                    return optimize_screw(
+                        self._grader, sizing, side, self.config, self.config.weights,
+                        top_k=_CONSTRUCT_TOP_K, planner=reusable,
+                        narrow=self._is_narrow_side(sizing, side), rejections=rejections,
                     )
+
+                sizing = analysis
+                window = level_convergence_window(vertebra.label, self.config)
+
+                def priority(candidate: Candidate, window=window) -> Tuple[int, bool]:
+                    return facet_fallback_priority(
+                        candidate.facet_grade if candidate.facet_grade >= 2 else 0,
+                        candidate.convergence_deg, window,
+                    )
+
+                try:
+                    candidates = search(analysis, side, rejections)
+                    if not candidates or priority(candidates[0]) != (0, False):
+                        prior = self._legacy_width_analysis(analysis, side)
+                        if prior is not None:
+                            recovered = search(prior, side, rejections)
+                            if recovered and (
+                                not candidates or priority(recovered[0]) < priority(candidates[0])
+                                or (priority(recovered[0]) == priority(candidates[0])
+                                    and recovered[0].facet_grade >= 2
+                                    and recovered[0].score > candidates[0].score)
+                            ):
+                                sizing = prior
+                                candidates = recovered
+                                for item in candidates:
+                                    item.warnings.append(LEGACY_WIDTH_RECHECK_WARNING)
                 except Exception:   # pragma: no cover - defensive
                     logger.exception(
                         "Optimizer failed for %s %s; falling back to the legacy planner",
@@ -1185,6 +1418,7 @@ class AutoScrewPlanner:
                     continue
                 if candidates:
                     per_screw[key] = candidates
+                    sizing_by_key[key] = sizing
                     keys[(vertebra.label, side)] = key
                     construct_levels[key] = int(vertebra.label)
             if reporter.cancelled:
@@ -1200,14 +1434,40 @@ class AutoScrewPlanner:
         for analysis, side in visited:
             key = keys.get((analysis.vertebra.label, side))
             candidate = chosen.get(key) if key is not None else None
-            planned, reason = (
-                self._screw_from_candidate(analysis, side, candidate)
-                if candidate is not None
-                else self._legacy_fallback(analysis, side)
-            )
+            if candidate is None:
+                planned, reason = self._legacy_fallback(analysis, side)
+            else:
+                planned, reason = self._screw_from_candidate(
+                    analysis, side, candidate, sizing=sizing_by_key[key],
+                )
+                label = analysis.vertebra.label
+                window = level_convergence_window(label, self.config)
+                tier = facet_fallback_priority(
+                    candidate.facet_grade if candidate.facet_grade >= 2 else 0,
+                    candidate.convergence_deg, window,
+                )
+                if planned is not None and tier != (0, False):
+                    legacy, _ = self._plan_screw(analysis, side)
+                    if legacy is not None and UNCONTAINED_NARROW_WARNING not in legacy.warnings:
+                        grade, outside = self._planned_facet_priority(legacy, window)
+                        legacy_tier = (grade if grade >= 2 else 0, outside)
+                        # The modes have different objective scales. Confidence
+                        # is their common score when two facet fallbacks tie.
+                        if legacy_tier < tier or (
+                            grade >= 2 and legacy_tier == tier and legacy.confidence > planned.confidence
+                        ):
+                            legacy.warnings.append("Legacy trajectory used after comparing planning alternatives")
+                            planned = legacy
             if planned is not None:
                 results.append(planned)
             else:
+                rejections = rejections_by_side.get((analysis.vertebra.label, side), set())
+                if trajectory_optimizer.NO_CONVERGING_TRAJECTORY in rejections and "facet" not in (
+                    reason or ""
+                ):
+                    reason = trajectory_optimizer.NO_CONVERGING_TRAJECTORY
+                elif "facet" in rejections and trajectory_optimizer.NO_CONVERGING_TRAJECTORY != reason:
+                    reason = f"no {side} catalogue screw avoids cephalad facet violation"
                 self._record_skip(analysis.vertebra.name, side, reason)
 
         self._stamp_construct_alignment(results)
@@ -1230,6 +1490,8 @@ class AutoScrewPlanner:
         analysis: PedicleAnalysisResult,
         side: str,
         candidate: Candidate,
+        *,
+        sizing: Optional[PedicleAnalysisResult] = None,
     ) -> Tuple[Optional[PlannedScrew], Optional[str]]:
         """Convert a chosen :class:`Candidate` into a fully graded screw.
 
@@ -1250,14 +1512,17 @@ class AutoScrewPlanner:
         uncertain = self._is_width_uncertain(analysis, side)
         if uncertain:
             warnings.append(WIDTH_UNCERTAIN_SCREW_WARNING)
-        narrow = self._is_narrow_side(analysis, side)
-        recommended = self._compute_diameter(pedicle_width, vertebra.name)
-        # A narrow side is planned at MIN_SCREW_DIAMETER by policy, not stepped
-        # down for containment, so it must not claim it was.
-        if not narrow and candidate.diameter < recommended - 1e-9:
+        sizing = analysis if sizing is None else sizing
+        narrow = self._is_narrow_side(sizing, side)
+        _, _, sizing_width = self._get_side_data(sizing, side)
+        recommended = self._compute_diameter(sizing_width, vertebra.name)
+        if (
+            not narrow and candidate.diameter < recommended - 1e-9
+            and not any(w.startswith("Diameter reduced ") for w in candidate.warnings)
+        ):
             warnings.append(
-                f"Diameter reduced from {recommended:.1f} to "
-                f"{candidate.diameter:.1f} mm for cortical containment"
+                f"Diameter reduced from {recommended:.1f} to {candidate.diameter:.1f} mm "
+                "after trajectory checks"
             )
 
         planned = self._finalise_screw(
@@ -1277,10 +1542,8 @@ class AutoScrewPlanner:
             endplate_reference_levels=analysis.endplate_reference_levels,
         )
         for message in candidate.warnings:
-            # The optimiser explains how a trajectory was chosen; the planner
-            # cannot re-derive those notes, and dropping them loses the only
-            # record that a constraint was relaxed.  Worded identically to the
-            # ones rebuilt above, so a repeat is a duplicate, not a new note.
+            # The candidate records why the search chose its trajectory and
+            # diameter, including any relaxed window.
             if message not in planned.warnings:
                 planned.warnings.append(message)
         planned.metrics["score"] = float(candidate.score)
@@ -1430,10 +1693,22 @@ class AutoScrewPlanner:
         vertebra_label: int,
         diameter: float,
         upper_endplate_normal: Optional[np.ndarray] = None,
+        convergence_window: Optional[Tuple[float, float]] = None,
     ) -> Optional[np.ndarray]:
         """Search an ipsilateral body grid and retain the safest trajectory."""
-        best_target: Optional[np.ndarray] = None
-        best_score: Optional[Tuple[float, float, float]] = None
+        return next(iter(self._legacy_ranked_targets(
+            entry, pedicle_axis_posterior, body_center, vertebra_label, diameter,
+            upper_endplate_normal, convergence_window,
+        )), None)
+
+    def _legacy_ranked_targets(
+        self, entry: np.ndarray, pedicle_axis_posterior: np.ndarray,
+        body_center: np.ndarray, vertebra_label: int, diameter: float,
+        upper_endplate_normal: Optional[np.ndarray],
+        convergence_window: Optional[Tuple[float, float]],
+        *, body_centered: bool = False,
+    ) -> List[np.ndarray]:
+        ranked = []
         side_sign = 1.0 if entry[0] >= body_center[0] else -1.0
 
         target_z = self._endplate_aligned_target_z(
@@ -1441,15 +1716,18 @@ class AutoScrewPlanner:
             float(body_center[1]),
             upper_endplate_normal,
         )
-        for lateral_offset in self.TARGET_LATERAL_OFFSETS:
-            candidate_anchor = np.array(
-                [
-                    body_center[0] + side_sign * lateral_offset,
-                    body_center[1],
-                    target_z,
-                ],
-                dtype=np.float64,
+        anchor_x = body_center[0] + side_sign * np.asarray(self.TARGET_LATERAL_OFFSETS)
+        if body_centered:
+            minimum, maximum = convergence_window or nonnegative_convergence_window(self.config)
+            if minimum > maximum or entry[1] <= body_center[1]:
+                return []
+            angles = np.minimum(np.arange(minimum, maximum + 2.5, 2.5), maximum)
+            anchor_x = entry[0] - side_sign * (entry[1] - body_center[1]) * np.tan(
+                np.radians(angles)
             )
+
+        for x in anchor_x:
+            candidate_anchor = np.array([x, body_center[1], target_z], dtype=np.float64)
             candidate = self._find_target_point(
                 entry,
                 pedicle_axis_posterior,
@@ -1468,9 +1746,16 @@ class AutoScrewPlanner:
                 candidate,
                 "left" if side_sign > 0.0 else "right",
             )
-            if convergence > self.MAX_CONVERGENCE_ANGLE or convergence < self.config.min_convergence_deg:
+            if not (
+                self.config.min_convergence_deg - 1e-6
+                <= convergence <= self.MAX_CONVERGENCE_ANGLE + 1e-6
+            ):
                 # Reject over-converging and laterally diverging candidates.
                 continue
+            if convergence_window is not None:
+                minimum, maximum = convergence_window
+                if not minimum - 1e-6 <= convergence <= maximum + 1e-6:
+                    continue
             _, breach_distance = self._evaluate_gertzbein_grade(
                 entry,
                 candidate,
@@ -1483,12 +1768,10 @@ class AutoScrewPlanner:
                 diameter,
                 label=vertebra_label,
             )
-            score = (breach_distance, -mean_hu, -length)
-            if best_score is None or score < best_score:
-                best_score = score
-                best_target = candidate
+            ranked.append(((breach_distance, -mean_hu, -length), candidate))
 
-        return best_target
+        ranked.sort(key=lambda item: item[0])
+        return [candidate for _, candidate in ranked]
 
     # =====================================================================
     # HU sampling

@@ -79,8 +79,8 @@ class PedicleAnalysisResult:
     right_pedicle_width: float = 0.0
 
     # The smaller of the two width estimates (bounding-box extent of the
-    # isthmus neighbourhood vs. inscribed diameter of the isthmus slice).  The
-    # reported width is the larger; this is the conservative floor a reviewer
+    # isthmus neighbourhood vs. inscribed diameter of the isthmus slice). This
+    # is the conservative floor a reviewer
     # can compare it against.  On the axial-fallback path it equals the width:
     # that path produces only one estimate, so there is no smaller one.
     left_width_lower_bound_mm: float = 0.0
@@ -143,6 +143,9 @@ class PedicleAnalysisResult:
 
     # Overall analysis status
     success: bool = False
+
+    # Previous width estimate, used only to re-check a failed planning threshold.
+    legacy_pedicle_widths: Dict[str, float] = field(default_factory=dict)
     warnings: List[str] = field(default_factory=list)
 
 

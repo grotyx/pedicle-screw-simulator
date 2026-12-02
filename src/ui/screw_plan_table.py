@@ -49,6 +49,7 @@ _WARNING_KEYWORDS = (
             "narrow pedicle",
             "not contained",
             "facet violation",
+            "convergence window relaxed",
             "cortical clearance",
         ),
     ),

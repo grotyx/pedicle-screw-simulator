@@ -13,6 +13,35 @@ current version; every other place the version appears is derived from it.
 
 ## [Unreleased]
 
+### Changed
+
+- Traditional planning searches for cephalad facet grades 0–1 first. Legacy
+  checks alternate seated rays and catalogue sizes. If only a grade 2–3
+  trajectory passes the other checks, it can be proposed with a Safety
+  warning that names the grade. The Optimizer applies the endplate rule
+  within the lowest feasible fallback grade. Fallbacks compare facet grade,
+  window fit and trajectory score across diameters, sweeps and planners.
+- Traditional L1–L5 and S1 planning excludes laterally diverging screws.
+  L5 targets 15–35° and S1 targets 20–40°, within the configured limits.
+  The Optimizer excludes negative convergence before forming its endplate
+  pool. An empty or unsuccessful target window leads to a body-centred
+  sweep across the configured nonnegative range. A feasible angle outside
+  the target range carries a Safety warning. CBT is exempt because it
+  diverges laterally by design.
+- Uncontained narrow screws allowed by the placement option are considered
+  only after exhausting trajectories that pass the narrow rule.
+- L5 length targets 80% of the estimated body depth intersected by the
+  seated trajectory, with the longest feasible length as the fallback.
+
+### Fixed
+
+- Coronal and pedicle subregion widths use the isthmus's inscribed diameter,
+  so an attached transverse process cannot inflate the width to its bounding
+  box extent. A failed plan can recheck the previous width judgement when
+  the EDT changes the narrow or uncertain classification. The reported
+  width stays the EDT measurement. Narrow status and the single diameter
+  reduction warning reflect the sizing policy used.
+
 ## [0.2.8] - 2026-11-03
 
 ### Changed

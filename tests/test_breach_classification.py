@@ -105,3 +105,63 @@ def test_facet_grade_handles_a_degenerate_trajectory():
     grader = ScrewGrader(_two_level())
     grade, _ = facet_violation_grade(grader, (30.0, 48.0, 20.0), (30.0, 48.0, 20.0), 6.0, 28)
     assert grade == 0
+
+
+def test_batch_facet_grades_match_scalar_at_penetration_boundary():
+    from src.core.breach_classification import facet_violation_grades_batch
+
+    image = _two_level(spacing=(0.75, 1.25, 0.5))
+    image.SetOrigin((12.0, -8.0, 3.0))
+    grader = ScrewGrader(image)
+    # With a 1 mm diameter, the ring reaches 0, 0.5, 1.0 and 1.5 mm into L3.
+    entries = np.array([
+        image.TransformContinuousIndexToPhysicalPoint((30.0, 48.0, z))
+        for z in (29.0, 34.0, 35.0, 36.0, 37.0, 35.0, 36.0, 37.0)
+    ])
+    targets = entries + np.array([[0.0, -length, 0.0]
+                                  for length in (30, 26, 21, 37, 33, 19, 44, 0)])
+    expected = [facet_violation_grade(grader, e, t, 1.0, 28)[0]
+                for e, t in zip(entries, targets, strict=True)]
+    assert expected == [0, 1, 2, 3, 3, 2, 3, 3]
+    np.testing.assert_array_equal(
+        facet_violation_grades_batch(grader, entries, targets, 1.0, 28), expected
+    )
+    assert not facet_violation_grades_batch(grader, entries, targets, 1.0, 29).any()
+
+
+def test_facet_batch_matches_scalar_at_exact_proximal_boundary():
+    from src.core.breach_classification import facet_violation_grades_batch
+
+    bone = np.zeros((45, 65, 70), np.uint8)
+    bone[19, 36, 32] = 29
+    mask = sitk.GetImageFromArray(bone)
+    mask.SetOrigin((0, 1.4092144669810112, 0))
+    grader = ScrewGrader(mask)
+    entry = np.array([30, 48, 20])
+    target = np.array([37.51824144737043, 14.030714889936704, 16.183756473929733])
+
+    assert facet_violation_grade(grader, entry, target, 4, 28)[0] == 3
+    entries = np.array([entry, [np.nan, 48, 20], entry])
+    targets = np.array([target, target, [np.inf, 14, 16]])
+    np.testing.assert_array_equal(
+        facet_violation_grades_batch(grader, entries, targets, 4, 28), [3, 0, 0]
+    )
+    assert facet_violation_grade(grader, entry, targets[-1], 4, 28)[0] == 0
+
+
+def test_oblique_facet_grades_match_for_mirrored_sides():
+    from src.core.breach_classification import facet_violation_grades_batch
+
+    bone = np.zeros((45, 65, 70), np.uint8)
+    bone[19, 36, [32, 37]] = 29
+    mask = sitk.GetImageFromArray(bone)
+    mask.SetOrigin((0, 1.4092144669810112, 0))
+    grader = ScrewGrader(mask)
+    entries = np.array([[30., 48., 20.], [39., 48., 20.]])
+    target = [37.51824144737043, 14.030714889936704, 16.183756473929733]
+    targets = np.array([target, [69 - target[0], *target[1:]]])
+
+    scalar = [facet_violation_grade(grader, head, tip, 4, 28)[0]
+              for head, tip in zip(entries, targets, strict=True)]
+    assert scalar == [3, 3]
+    np.testing.assert_array_equal(facet_violation_grades_batch(grader, entries, targets, 4, 28), scalar)

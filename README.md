@@ -195,7 +195,7 @@ data/README.md   local-data privacy instructions; no clinical data
 - Automatic planning is geometric research software, not clinically validated navigation.
 - Results depend on DICOM geometry and segmentation quality.
 - Deformity, fracture, implants, artifacts, transitional anatomy, and poor segmentation may invalidate proposals.
-- Pedicle isthmus detection is geometric (coronal cross-section minimum on the TotalSegmentator mask) and not validated on deformity.
+- Pedicle isthmus detection uses the minimum-area coronal section. Coronal and subregion widths use its inscribed diameter, which can under-read by a voxel on coarse masks. Deformity can affect both the section and the width.
 - Standalone builds are provided for Apple Silicon macOS and Windows x64; Intel macOS and Linux packages are not provided.
 - TotalSegmentator is bundled in standalone builds. Only the Spine Only models ship with the Windows build; other weights are downloaded on first use. Segmentation needs substantial memory and disk space.
 - The optional pedicle subregion model (nnU-Net pedicle/corpus/lamina label refinement) requires a source install with `nnunetv2`; standalone packages refuse it.
