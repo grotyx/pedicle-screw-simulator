@@ -46,7 +46,12 @@ from .pedicle_analyzer import (
     resolve_endplate_references,
 )
 from .planner_config import PlannerConfig
-from .screw_geometry import convergence_angle_deg, craniocaudal_angle_deg, endplate_angle_deg
+from .screw_geometry import (
+    convergence_angle_deg,
+    craniocaudal_angle_deg,
+    endplate_angle_deg,
+    high_convergence_threshold_deg,
+)
 from .screw_grading import ENTRY_ZONE_MM, ScrewGrader, resample_mask_to_ct
 from .trajectory_optimizer import (
     Candidate,
@@ -1178,7 +1183,7 @@ class AutoScrewPlanner:
         convergence_angle = self._compute_convergence_angle(entry, target, side)
         craniocaudal_angle = self._compute_craniocaudal_angle(entry, target)
 
-        if convergence_angle > 30.0:
+        if convergence_angle > high_convergence_threshold_deg(vertebra.label):
             warnings.append(
                 f"High convergence angle {convergence_angle:.1f}° — verify on CT"
             )

@@ -10,6 +10,7 @@ DICOM **LPS** coordinate system.
 from __future__ import annotations
 
 import logging
+import math
 from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
@@ -365,6 +366,17 @@ class PedicleAnalyzer:
     # caudal, which no L2 pedicle does.  Such a fit is discarded in favour of
     # body centre -> isthmus.
     MAX_AXIS_TILT_RATIO: float = 0.7
+    #: S1 axes converge toward the promontory within this range (deg).
+    S1_CONVERGENCE_RANGE_DEG = (20.0, 40.0)
+    #: Half-width of the midline band that locates the S1 anterior cortex (mm).
+    S1_MIDLINE_BAND_MM = 10.0
+    #: S1 targets sit this far behind the midline anterior cortex (mm).
+    S1_TARGET_INSET_MM = 5.0
+    #: Shortest and longest unbroken S1 bone run that counts as a corridor (mm).
+    S1_MIN_CORRIDOR_MM = 30.0
+    S1_MAX_CORRIDOR_MM = 70.0
+    #: Length dropped at each end of an S1 run before its clearance (mm).
+    S1_END_TRIM_MM = 5.0
     # Fewest labelled voxels on one side before that side is measured.  Below
     # this the label is a speck of leakage rather than a pedicle.
     MIN_LABEL_SIDE_VOXELS: int = 20
@@ -667,6 +679,7 @@ class PedicleAnalyzer:
             self._report_held_warnings(result, held_warnings)
             result.method = "+".join(methods)
             result.success = True
+            self._aim_s1_axes(result, binary)
             self._apply_plausibility_gate(result, binary)
             return result
 
@@ -814,6 +827,7 @@ class PedicleAnalyzer:
 
         # The gate runs last on both exits: it may append to `method`, so it
         # has to see the method the detection paths settled on.
+        self._aim_s1_axes(result, binary)
         self._apply_plausibility_gate(result, binary)
         return result
 
@@ -1610,6 +1624,104 @@ class PedicleAnalyzer:
         following it lands the entry point a centimetre off the isthmus.
         """
         return abs(float(axis[2])) > cls.MAX_AXIS_TILT_RATIO * abs(float(axis[1]))
+
+    def _aim_s1_axes(self, result: PedicleAnalysisResult, binary: np.ndarray) -> None:
+        """Re-place each S1 corridor along the longest bone run to the promontory.
+
+        The S1 label holds the body and the posterior arch, with the canal a
+        hole between them, and the ala is mostly sacrum.  The isthmus search
+        therefore tends to settle on the lamina behind the canal, and its axis
+        on the ala; following either lands the entry on the midline or finds
+        no corridor at all.  An S1 screw runs from the dorsal surface through
+        the pedicle, converging 20-40 deg, parallel to the upper endplate, to
+        the anterior cortex near the midline.  Lines of that family are cast
+        back from targets just behind the midline anterior cortex.  Among those
+        with an unbroken S1 bone run of at least ``S1_MIN_CORRIDOR_MM``, the
+        one with the most bone clearance (twice the smallest distance to the
+        bone surface along it) sets this side's centre (on the run, so the
+        entry ray starts in bone), posterior axis and width.  A side without
+        such a run keeps what it had, as does a side no search found.  An
+        endplate steeper than 45 deg along a line is not trusted for that
+        line, which then stays in the axial plane.
+        """
+        body = result.vertebral_body_center
+        if result.vertebra.label != 26 or body is None:
+            return
+        body = np.asarray(body, dtype=np.float64)
+        points = self._indices_to_lps(np.argwhere(binary))
+        band = points[
+            (np.abs(points[:, 0] - body[0]) <= self.S1_MIDLINE_BAND_MM)
+            & (np.abs(points[:, 2] - body[2]) <= self.S1_MIDLINE_BAND_MM)
+        ]
+        if band.size == 0:
+            return
+        front_y = float(band[:, 1].min())  # anterior cortex at the midline (LPS -Y)
+        normal = result.upper_endplate_normal
+        normal = None if normal is None else np.asarray(normal, dtype=np.float64)
+        direction = np.asarray(self._mask_image.GetDirection(), dtype=np.float64).reshape(3, 3)
+        to_index = np.linalg.inv(direction.T) / np.asarray(self._spacing, dtype=np.float64)
+        origin = np.asarray(self._origin, dtype=np.float64)
+        # Half the finest spacing, so a one-voxel gap cannot fall between samples.
+        step = 0.5 * float(min(self._spacing))
+        steps = np.arange(0.0, self.S1_MAX_CORRIDOR_MM, step)
+        trim = int(round(self.S1_END_TRIM_MM / step))
+        bone_idx = np.argwhere(binary)
+        lo, hi = bone_idx.min(axis=0), bone_idx.max(axis=0) + 1
+        # One background voxel all round: EDT treats the array edge as bone.
+        crop = np.pad(binary[lo[0]:hi[0], lo[1]:hi[1], lo[2]:hi[2]], 1)
+        lo_zyx = lo - 1
+        clearance_map = 2.0 * ndi.distance_transform_edt(
+            crop, sampling=tuple(float(v) for v in np.asarray(self._spacing)[::-1]),
+        )
+
+        def corridor(target: np.ndarray, anterior: np.ndarray) -> Tuple[float, float]:
+            """(unbroken bone run, clearance over it) along -anterior from target."""
+            ijk = np.rint((target - steps[:, None] * anterior - origin) @ to_index).astype(int)
+            zyx = ijk[:, ::-1] - lo_zyx
+            inside = np.all((zyx >= 0) & (zyx < crop.shape), axis=1)
+            width = np.zeros(len(steps))
+            width[inside] = clearance_map[zyx[inside, 0], zyx[inside, 1], zyx[inside, 2]]
+            miss = np.flatnonzero(width <= 0.0)
+            run = int(miss[0]) if miss.size else len(steps)
+            # The ends sit on the anterior and dorsal cortex, thin by definition.
+            core = width[trim:max(run - trim, 0)]
+            return float(steps[run - 1]) if run else 0.0, float(core.min()) if core.size else 0.0
+
+        low, high = self.S1_CONVERGENCE_RANGE_DEG
+        for side in ("left", "right"):
+            if self._recorded_center(result, side) is None:
+                continue  # a side no search found stays missing
+            sign = 1.0 if side == "left" else -1.0  # patient left is +X
+            best = None
+            for angle in np.arange(low, high + 1e-6, 2.5):
+                anterior = np.array([-sign * math.tan(math.radians(angle)), -1.0, 0.0])
+                if normal is not None and abs(normal[2]) > 1e-6:
+                    anterior[2] = -(normal[0] * anterior[0] + normal[1] * anterior[1]) / normal[2]
+                    if abs(anterior[2]) > math.hypot(anterior[0], anterior[1]):
+                        anterior[2] = 0.0  # endplate too steep to trust: stay axial
+                anterior /= np.linalg.norm(anterior)
+                for lateral in (0.0, 3.0, 6.0):
+                    for dz in np.arange(-4.0, 8.1, 2.0):
+                        target = np.array([
+                            body[0] + sign * lateral,
+                            front_y + self.S1_TARGET_INSET_MM,
+                            body[2] + dz,
+                        ])
+                        run, clearance = corridor(target, anterior)
+                        if run < self.S1_MIN_CORRIDOR_MM:
+                            continue
+                        key = (clearance, run, -abs(angle - 30.0))
+                        if best is None or key > best[0]:
+                            best = (key, target, anterior)
+            if best is None:
+                continue
+            (clearance, run, _), target, anterior = best
+            setattr(result, f"{side}_pedicle_center", target - anterior * (0.7 * run))
+            setattr(result, f"{side}_pedicle_width", clearance)
+            setattr(result, f"{side}_width_lower_bound_mm", clearance)
+            # The isthmus width belonged to the old centre; do not recheck with it.
+            result.legacy_pedicle_widths.pop(side, None)
+            setattr(result, f"{side}_pedicle_axis", -anterior)
 
     @staticmethod
     def _body_centre_axis(

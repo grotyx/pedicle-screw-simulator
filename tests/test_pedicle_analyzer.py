@@ -1830,3 +1830,124 @@ def test_inscribed_width_corrects_along_the_limiting_axis():
 def test_inscribed_width_uses_larger_spacing_at_a_boundary_tie():
     section = np.argwhere(np.ones((3, 7), dtype=bool))
     assert PedicleAnalyzer._inscribed_width_mm(section, (2.0, 1.0)) == pytest.approx(6.0)
+
+
+def _convergence_deg(axis_posterior: np.ndarray) -> float:
+    """Medial angle of the anterior-pointing axis, signed by side later."""
+    anterior = -np.asarray(axis_posterior, dtype=np.float64)
+    return math.degrees(math.atan2(abs(anterior[0]), -anterior[1]))
+
+
+def test_s1_axes_aim_at_promontory_not_sacral_ala():
+    """S1 centres and axes are re-placed on the bone corridor to the promontory.
+
+    The phantom is a body, two pedicle columns around a canal hole, and an
+    arch behind.  The seeds sit on the lamina behind the canal with axes
+    running 45 deg laterally, as on a real S1.  After re-aiming, each centre
+    lies in its own pedicle column and each axis converges 20-40 deg.
+    """
+    arr = np.zeros((40, 80, 80), dtype=np.uint8)
+    arr[10:30, 10:30, 25:56] = 26     # body; anterior cortex at y = 10
+    arr[10:30, 30:42, 25:36] = 26     # right pedicle (low x)
+    arr[10:30, 30:42, 45:56] = 26     # left pedicle (high x)
+    arr[10:30, 42:52, 25:56] = 26     # posterior arch
+    img = sitk.GetImageFromArray(arr)
+    analyzer = PedicleAnalyzer(img)
+    vertebra = analyzer.get_available_vertebrae()[0]
+    result = PedicleAnalysisResult(vertebra=vertebra)
+    result.vertebral_body_center = np.array([40.0, 20.0, 20.0])
+    for side, x in (("left", 43.0), ("right", 37.0)):
+        setattr(result, f"{side}_pedicle_center", np.array([x, 46.0, 20.0]))
+        lateral = 1.0 if side == "left" else -1.0
+        setattr(result, f"{side}_pedicle_axis", np.array([0.7 * lateral, 0.7, 0.0]) / math.hypot(0.7, 0.7))
+
+    analyzer._aim_s1_axes(result, (arr == 26).astype(np.uint8))
+
+    for side, sign, (lo, hi) in (("left", 1.0, (45, 56)), ("right", -1.0, (25, 36))):
+        axis = getattr(result, f"{side}_pedicle_axis")
+        centre = getattr(result, f"{side}_pedicle_center")
+        assert axis[1] > 0.0                       # posterior-pointing
+        assert sign * axis[0] > 0.0                # anterior end runs medially
+        assert 20.0 - 1e-6 <= _convergence_deg(axis) <= 40.0 + 1e-6
+        assert lo <= centre[0] < hi and 30.0 <= centre[1] < 52.0
+        idx = np.rint(centre).astype(int)
+        assert arr[idx[2], idx[1], idx[0]] == 26   # the entry ray starts in bone
+        # Width is the corridor's bone clearance, not the lamina it started on.
+        width = getattr(result, f"{side}_pedicle_width")
+        assert 4.0 <= width <= 11.0
+        assert getattr(result, f"{side}_width_lower_bound_mm") == width
+
+
+def test_s1_axis_aiming_leaves_lumbar_levels_alone():
+    img = _make_mask(shape=(40, 80, 80))
+    img = _paint_label(img, 27, (slice(10, 30), slice(10, 40), slice(25, 55)))
+    analyzer = PedicleAnalyzer(img)
+    result = PedicleAnalysisResult(vertebra=analyzer.get_available_vertebrae()[0])
+    result.vertebral_body_center = np.array([40.0, 25.0, 20.0])
+    result.left_pedicle_center = np.array([56.0, 50.0, 22.0])
+    result.left_pedicle_axis = np.array([0.6, 0.8, 0.0])
+    analyzer._aim_s1_axes(result, (sitk.GetArrayFromImage(img) == 27).astype(np.uint8))
+    np.testing.assert_allclose(result.left_pedicle_axis, [0.6, 0.8, 0.0])
+
+
+def _s1_corridor_case(arr, spacing=(1.0, 1.0, 1.0), sides=("left", "right"), normal=None):
+    """Run ``_aim_s1_axes`` on *arr* (z, y, x) with lamina seeds, as on a real S1."""
+    img = sitk.GetImageFromArray(arr)
+    img.SetSpacing(spacing)
+    analyzer = PedicleAnalyzer(img)
+    result = PedicleAnalysisResult(vertebra=analyzer.get_available_vertebrae()[0])
+    sx, sy, sz = spacing
+    result.vertebral_body_center = np.array([40.0 * sx, 20.0 * sy, 20.0 * sz])
+    result.upper_endplate_normal = normal
+    for side, x in (("left", 43.0), ("right", 37.0)):
+        if side in sides:
+            setattr(result, f"{side}_pedicle_center", np.array([x * sx, 46.0 * sy, 20.0 * sz]))
+            lateral = 1.0 if side == "left" else -1.0
+            setattr(result, f"{side}_pedicle_axis", np.array([0.7 * lateral, 0.7, 0.0]) / math.hypot(0.7, 0.7))
+    result.legacy_pedicle_widths = {side: 8.0 for side in sides}
+    analyzer._aim_s1_axes(result, (arr == 26).astype(np.uint8))
+    return result
+
+
+def _s1_phantom(z_lo=10, z_hi=30):
+    arr = np.zeros((40, 80, 80), dtype=np.uint8)
+    arr[z_lo:z_hi, 10:30, 25:56] = 26
+    arr[z_lo:z_hi, 30:42, 25:36] = 26
+    arr[z_lo:z_hi, 30:42, 45:56] = 26
+    arr[z_lo:z_hi, 42:52, 25:56] = 26
+    return arr
+
+
+def test_s1_aiming_width_counts_the_bounding_box_faces():
+    """A 3-slice S1 reports about its 3 mm thickness, not a box-edge artefact.
+
+    EDT runs to background voxel centres, so the width can read one voxel
+    (1 mm) over the thickness; without padding the faces it read ~99 mm.
+    """
+    result = _s1_corridor_case(_s1_phantom(19, 22))
+    for side in ("left", "right"):
+        assert getattr(result, f"{side}_pedicle_width") <= 3.0 + 1.0 + 1e-6
+
+
+def test_s1_aiming_leaves_an_unfound_side_missing_and_drops_old_widths():
+    result = _s1_corridor_case(_s1_phantom(), sides=("left",))
+    assert result.right_pedicle_center is None and result.right_pedicle_axis is None
+    assert "left" not in result.legacy_pedicle_widths
+
+
+def test_s1_aiming_ignores_an_endplate_too_steep_to_trust():
+    """A near-vertical endplate normal would tip the axis out of the pedicle."""
+    result = _s1_corridor_case(_s1_phantom(), normal=np.array([0.0, 1.0, 0.05]))
+    for side in ("left", "right"):
+        axis = getattr(result, f"{side}_pedicle_axis")
+        assert abs(axis[2]) <= math.hypot(axis[0], axis[1]) + 1e-9
+
+
+def test_s1_aiming_does_not_step_over_a_one_voxel_gap():
+    """At 0.25 mm Y spacing a one-slice gap between body and pedicles breaks every run."""
+    arr = _s1_phantom()
+    arr = np.repeat(arr, 4, axis=1)            # Y spacing 0.25 mm
+    arr[:, 4 * 30, :] = 0                      # one-voxel cut behind the body
+    result = _s1_corridor_case(arr, spacing=(1.0, 0.25, 1.0))
+    for side, x in (("left", 43.0), ("right", 37.0)):
+        np.testing.assert_allclose(getattr(result, f"{side}_pedicle_center"), [x, 46.0 * 0.25, 20.0])

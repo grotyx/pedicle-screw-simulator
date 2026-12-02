@@ -29,6 +29,15 @@ def unit_trajectory(entry: Point3, target: Point3) -> Tuple[float, float, float]
     return (dx / length, dy / length, dz / length)
 
 
+def high_convergence_threshold_deg(label: int) -> float:
+    """Convergence above which a screw is flagged for review on CT.
+
+    S1 screws aim medially at the promontory, where 30-40 deg is routine, so
+    only angles beyond its 40 deg window are flagged there.
+    """
+    return 40.0 if label == 26 else 30.0
+
+
 def convergence_angle_deg(entry: Point3, target: Point3, side: Optional[str]) -> float:
     dx = float(target[0]) - float(entry[0])
     dy = float(target[1]) - float(entry[1])

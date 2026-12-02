@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional, 
 
 from src.models.screw import Screw
 
-from ..core.screw_geometry import endplate_angle_deg
+from ..core.screw_geometry import endplate_angle_deg, high_convergence_threshold_deg
 from ..core.vertebra import aiming_endplate_normal
 from ..utils.constants import (
     DEFAULT_SCREW_DIAMETER,
@@ -115,10 +115,6 @@ _GRADER_MEASURED_METRIC_KEYS = (
     "surface_hu_coverage_pct",
 )
 
-#: Mirrors the planner's ``High convergence angle`` threshold
-#: (:meth:`src.core.auto_screw_planner.AutoScrewPlanner._finalise_screw`), so a
-#: manual and an auto screw are flagged at the same convergence.
-_HIGH_CONVERGENCE_ANGLE_DEG = 30.0
 
 #: Thresholds an untouched tool judges a screw against.  They mirror
 #: :class:`~src.core.planner_config.PlannerConfig`'s own defaults rather than
@@ -761,8 +757,9 @@ class ScrewTool:
         if facet_grade >= 2:
             warnings.append(f"Facet violation grade {facet_grade}: {facet_text}")
         # ``Screw.medial_angle`` is the same signed convergence the planner
-        # computes, so the same threshold flags the same trajectories.
-        if screw.medial_angle > _HIGH_CONVERGENCE_ANGLE_DEG:
+        # computes, and the threshold is shared, so a manual and an auto screw
+        # are flagged at the same convergence.
+        if screw.medial_angle > high_convergence_threshold_deg(result.label):
             warnings.append(
                 f"High convergence angle {screw.medial_angle:.1f}° — verify on CT"
             )

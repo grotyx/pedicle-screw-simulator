@@ -32,6 +32,14 @@ current version; every other place the version appears is derived from it.
   only after exhausting trajectories that pass the narrow rule.
 - L5 length targets 80% of the estimated body depth intersected by the
   seated trajectory, with the longest feasible length as the fallback.
+- S1 corridors aim at the promontory. The S1 pedicle centre, axis and width
+  come from the line with the most bone clearance that runs from the dorsal
+  surface to just behind the midline anterior cortex, converging 20–40° and
+  parallel to the upper endplate. The isthmus search often settled on the
+  lamina behind the canal, with an axis along the ala. A side without such
+  a line keeps its isthmus result.
+- The "High convergence angle" review flag starts above 40° at S1 (30°
+  elsewhere), since 30–40° is routine for an S1 screw.
 
 ### Fixed
 
