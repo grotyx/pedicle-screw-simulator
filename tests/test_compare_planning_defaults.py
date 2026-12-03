@@ -4,28 +4,21 @@ import subprocess
 import sys
 from pathlib import Path
 
-import numpy as np
-
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
 import compare_planning_defaults as cpd  # noqa: E402
 
-from tests.test_auto_screw_planner import (  # noqa: E402
-    _make_analysis,
-    _make_bone_cylinder,
-    _make_thin_medial_wall_phantom,
-)
+from tests.test_auto_screw_planner import _make_analysis, _make_bone_cylinder  # noqa: E402
+from tests.test_trajectory_optimizer import _narrow_setup  # noqa: E402
 
 
 def _uncontained_narrow():
-    """A narrow left side whose best trajectory still breaches medially."""
-    ct, mask = _make_thin_medial_wall_phantom(lateral_edge=41)
-    analysis = _make_analysis(
-        left_center=np.array([40.0, 37.0, 20.0]),
-        body_center=np.array([40.0, 18.0, 20.0]),
-        left_width=4.5,
-    )
+    """A narrow left side that only fits under the lateral Grade B policy."""
+    ct, mask, analysis = _narrow_setup()
+    assert analysis.left_pedicle_width < cpd.CURRENT_CONFIG.narrow_pedicle_mm
+    analysis.width_flags.pop("left", None)
+    analysis.right_pedicle_center = None
     return ct, mask, analysis
 
 
@@ -41,9 +34,11 @@ def test_previous_uncontained_narrow_screw_is_now_skipped():
     rows = cpd.compare_defaults(ct, mask, [analysis])
 
     left = next(r for r in rows if r.side == "left")
-    assert left.level == "L5"
+    assert left.level == "L4"
     assert left.previous.screw is not None
-    assert left.previous.screw.metrics["medial_breach_mm"] > 0.0
+    assert left.previous.screw.gertzbein_grade == "B"
+    assert left.previous.screw.metrics["medial_breach_mm"] == 0.0
+    assert left.previous.screw.metrics["lateral_breach_mm"] > 0.0
     assert left.current.screw is None
     assert "no contained trajectory" in left.current.reason
     assert left.change == "now skipped"
@@ -63,7 +58,7 @@ def test_levels_filter_and_report_leak_no_path(tmp_path):
     ct, mask, analysis = _uncontained_narrow()
     assert cpd.compare_defaults(ct, mask, [analysis], levels=["L1"]) == []
 
-    lines = cpd.format_report(cpd.compare_defaults(ct, mask, [analysis], levels=["l5"]))
+    lines = cpd.format_report(cpd.compare_defaults(ct, mask, [analysis], levels=["l4"]))
 
     text = "\n".join(lines)
     assert "now skipped" in text and "screws placed: previous" in text

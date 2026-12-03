@@ -9,6 +9,7 @@ analytically.
 import math
 import os
 import sys
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -25,6 +26,7 @@ from src.core.pedicle_analyzer import (
     endplate_no_reference_warning,
 )
 from src.core.planner_config import PlannerConfig
+from src.core.screw_grading import GradeResult
 from src.core.vertebra import PedicleAnalysisResult, Vertebra
 
 # ---------------------------------------------------------------------------
@@ -481,6 +483,7 @@ class TestTargetPointFinding:
             body_center,
             vertebra_label=27,
             diameter=6.0,
+            side="left",
         )
 
         assert target is not None
@@ -522,6 +525,7 @@ class TestTargetPointFinding:
             body_center,
             vertebra_label=27,
             diameter=6.0,
+            side="left",
         )
 
         assert target is not None
@@ -557,6 +561,7 @@ class TestTargetPointFinding:
             body_center,
             vertebra_label=27,
             diameter=6.0,
+            side="left",
         )
 
         assert target is not None
@@ -593,6 +598,7 @@ class TestTargetPointFinding:
             body_center,
             vertebra_label=27,
             diameter=6.5,
+            side="left",
         )
 
         assert target == pytest.approx((45.0, 10.0, 20.0))
@@ -862,8 +868,8 @@ class TestPlanScrew:
 
         assert result is None
 
-    def test_plan_screw_narrow_pedicle_is_planned_at_the_minimum_diameter(self):
-        """A narrow pedicle gets the smallest screw, not a dropped side."""
+    def test_plan_screw_narrow_width_can_use_a_larger_implant(self):
+        """A low measured width can still have a wide, contained trajectory."""
         ct, mask = _make_bone_cylinder()
         planner = AutoScrewPlanner(ct, mask)
         analysis = _make_analysis(left_width=3.0, right_width=3.0)
@@ -871,7 +877,7 @@ class TestPlanScrew:
         result = planner.plan_screw(analysis, "left")
 
         assert result is not None
-        assert result.diameter_mm == pytest.approx(AutoScrewPlanner.MIN_SCREW_DIAMETER)
+        assert result.diameter_mm > AutoScrewPlanner.MIN_SCREW_DIAMETER
         assert result.metrics["narrow_pedicle"] is True
 
     def test_plan_screw_invalid_side_raises(self):
@@ -915,37 +921,33 @@ class TestPlanScrew:
             assert result.diameter_mm == pytest.approx(4.0)
             assert result.metrics["medial_breach_mm"] == 0.0
 
-    def test_diameter_is_reduced_until_trajectory_is_grade_a_or_b(
-        self,
-        monkeypatch,
-    ):
+    def test_diameter_is_reduced_until_trajectory_is_grade_a(self, monkeypatch):
         ct, mask = _make_bone_cylinder()
         planner = AutoScrewPlanner(ct, mask)
-        monkeypatch.setattr(
-            planner,
-            "_evaluate_gertzbein_grade",
-            lambda _entry, _target, diameter, _label: (
-                ("C", 2.5) if diameter > 6.5 else ("A", 0.0)
-            ),
-        )
 
+        def grade(_entry, _target, diameter, label, **kwargs):
+            if diameter > 6.5:
+                return GradeResult("C", 2.5, 0.0, label, 450.0, 400.0)
+            return GradeResult("A", 0.0, 1.0, label, 450.0, 400.0)
+
+        monkeypatch.setattr(planner._grader, "grade", grade)
         result = planner.plan_screw(_make_analysis(left_width=9.5), "left")
 
         assert result is not None
-        assert result.gertzbein_grade in {"A", "B"}
+        assert result.gertzbein_grade == "A"
         assert result.diameter_mm == pytest.approx(6.5)
         assert any("Diameter reduced" in warning for warning in result.warnings)
 
     @staticmethod
     def _plan_with_legacy_grade(monkeypatch, config, grade, breach, medial=0.0):
-        """Plan a normal-width left side with every legacy grading forced."""
+        """Plan a normal-width left side with a controlled single-screw grade."""
         ct, mask = _make_bone_cylinder()
         planner = AutoScrewPlanner(ct, mask, config=config)
         monkeypatch.setattr(
-            planner, "_evaluate_gertzbein_grade", lambda *_args: (grade, breach)
-        )
-        monkeypatch.setattr(
-            planner, "_medial_breach_key", lambda *_args: (medial, breach)
+            planner._grader, "grade", lambda *a, **kw: GradeResult(
+                grade, breach, 0.0, 27, 450.0, 400.0,
+                medial_breach_mm=medial, lateral_breach_mm=breach, craniocaudal_breach_mm=0.0,
+            )
         )
         screws = planner.plan_all([_make_analysis(left_width=8.0)], sides="left")
         return screws, planner.skipped_sides
@@ -976,6 +978,7 @@ class TestPlanScrew:
         assert (len(screws) == 1) is placed
         if placed:
             assert skipped == []
+            assert screws[0].gertzbein_grade == grade
             assert not any("Diameter reduced" in w for w in screws[0].warnings)
 
     @pytest.mark.parametrize("accepted", ["B", "C"])
@@ -1479,11 +1482,8 @@ class TestPlannerConfig:
         planner = AutoScrewPlanner(
             ct, mask, config=PlannerConfig(implant_diameters_mm=(4.5, 5.5, 6.5))
         )
-        assert planner._next_smaller_diameter(6.5) == pytest.approx(5.5)
-        assert planner._next_smaller_diameter(5.5) == pytest.approx(4.5)
-        assert planner._next_smaller_diameter(4.5) is None
-        # A recommendation between catalogue entries steps to the next one below.
-        assert planner._next_smaller_diameter(6.0) == pytest.approx(5.5)
+        assert planner._candidate_diameters(9.0, "L5", narrow=False) == (6.5, 5.5, 4.5)
+        assert planner._candidate_diameters(4.5, "L5", narrow=True) == (6.5, 5.5, 4.5)
 
     def test_length_limits_read_an_unsorted_catalogue(self):
         from src.core.planner_config import PlannerConfig
@@ -1844,8 +1844,8 @@ class TestNarrowPedicle:
 
         assert screw is not None
         assert WIDTH_UNCERTAIN_SCREW_WARNING in screw.warnings
-        # An untrustworthy measurement is planned as if it were narrow.
-        assert screw.diameter_mm == pytest.approx(4.0)
+        # An untrustworthy measurement uses the wider narrow search.
+        assert screw.diameter_mm > 4.0
         assert screw.metrics["narrow_pedicle"] is True
 
     def test_a_flagged_width_is_not_described_as_narrow(self):
@@ -1853,7 +1853,7 @@ class TestNarrowPedicle:
 
         An implausibly *wide* side used to produce "Narrow pedicle (24.0 mm):
         4.0 mm screw is 17 % of the width" -- a sentence that contradicts its
-        own number.  The policy is unchanged; only the words are.
+        own number. The width uncertainty warning describes this case.
         """
         from src.core.auto_screw_planner import (
             NARROW_PEDICLE_WARNING_PREFIX,
@@ -1895,7 +1895,7 @@ class TestNarrowPedicle:
         assert screw.metrics["width_uncertain"] is False
         assert screw.warnings[0].startswith(NARROW_PEDICLE_WARNING_PREFIX)
 
-    def test_a_narrow_side_is_planned_with_the_smallest_screw(self):
+    def test_a_narrow_width_warning_reports_the_selected_screw(self):
         from src.core.auto_screw_planner import AutoScrewPlanner
         from src.core.planner_config import PlannerConfig
 
@@ -1908,12 +1908,13 @@ class TestNarrowPedicle:
         assert planner.skipped_sides == []
         assert len(screws) == 1
         screw = screws[0]
-        assert screw.diameter_mm == pytest.approx(4.0)
+        assert screw.diameter_mm > 4.0
         assert screw.metrics["narrow_pedicle"] is True
         assert screw.metrics["pedicle_width_mm"] == pytest.approx(4.5)
+        fill = 100.0 * screw.diameter_mm / 4.5
         assert screw.warnings[0] == (
-            "Narrow pedicle (4.5 mm): 4.0 mm screw is 89 % of the width — "
-            "verify the measurement or accept a lateral (in-out-in) breach"
+            f"Narrow pedicle (4.5 mm): {screw.diameter_mm:.1f} mm screw is "
+            f"{fill:.0f} % of the measured width — verify on CT"
         )
 
     def test_a_normal_side_is_not_marked_narrow(self):
@@ -1974,7 +1975,9 @@ class TestNarrowPedicle:
             body_center=np.array([40.0, 18.0, 20.0]),
             left_width=4.5,                     # below the 5.0 mm narrow threshold
         )
-        planner = AutoScrewPlanner(ct, mask, config=PlannerConfig(mode="legacy"))
+        planner = AutoScrewPlanner(
+            ct, mask, config=PlannerConfig(mode="legacy", implant_diameters_mm=(4.0,)),
+        )
         on_axis = planner._grader.grade(
             np.array([40.0, 44.5, 20.0]), np.array([40.0, 9.5, 20.0]),
             4.0, label=27, side="left",
@@ -2000,7 +2003,9 @@ class TestNarrowPedicle:
 
         ct, mask = _make_bone_cylinder()
         analysis = _make_analysis(left_width=4.5)
-        planner = AutoScrewPlanner(ct, mask, config=PlannerConfig(mode="legacy"))
+        planner = AutoScrewPlanner(
+            ct, mask, config=PlannerConfig(mode="legacy", implant_diameters_mm=(4.0,)),
+        )
 
         screw = planner.plan_screw(analysis, "left")
 
@@ -2037,26 +2042,17 @@ class TestNarrowPedicle:
         assert reason.startswith("narrow left pedicle: no contained trajectory")
         assert "medial breach" in reason and reason.endswith("not placed")
 
-    def test_the_opt_in_places_an_uncontained_narrow_side_with_warnings(self):
-        """With the option on, today's placement stands -- and says why."""
-        from src.core.auto_screw_planner import (
-            UNCONTAINED_NARROW_WARNING,
-            AutoScrewPlanner,
-            medial_breach_warning,
-        )
-
+    def test_the_opt_in_cannot_place_a_medial_breach(self):
+        """The opt-in cannot bypass the medial wall check."""
         ct, mask, analysis = self._uncontained_narrow_case()
         planner = AutoScrewPlanner(
             ct, mask,
-            config=PlannerConfig(mode="legacy", place_uncontained_narrow=True),
+            config=PlannerConfig(
+                mode="legacy", accepted_breach_grade="C", place_uncontained_narrow=True,
+            ),
         )
 
-        screw = planner.plan_screw(analysis, "left")
-
-        assert screw is not None
-        assert screw.metrics["medial_breach_mm"] > 0.0
-        assert medial_breach_warning(screw.metrics["medial_breach_mm"]) in screw.warnings
-        assert UNCONTAINED_NARROW_WARNING in screw.warnings
+        assert planner.plan_screw(analysis, "left") is None
 
     @pytest.mark.parametrize("opt_in", [False, True])
     def test_a_contained_narrow_side_is_placed_either_way(self, opt_in):
@@ -2093,6 +2089,7 @@ class TestNarrowPedicle:
         def forced(*args, **kwargs):
             planned = original(*args, **kwargs)
             planned.gertzbein_grade = grade
+            planned.breach_mm = max(medial, lateral, craniocaudal)
             planned.metrics["medial_breach_mm"] = medial
             planned.metrics["lateral_breach_mm"] = lateral
             planned.metrics["craniocaudal_breach_mm"] = craniocaudal
@@ -2101,6 +2098,25 @@ class TestNarrowPedicle:
         monkeypatch.setattr(planner, "_finalise_screw", forced)
         screws = planner.plan_all([analysis], sides="left")
         return screws, planner.skipped_sides
+
+    def test_the_opt_in_places_a_grade_b_craniocaudal_breach_at_minimum_diameter(self, monkeypatch):
+        from src.core.auto_screw_planner import UNCONTAINED_NARROW_WARNING
+
+        screws, skipped = self._plan_narrow_with_breaches(
+            monkeypatch,
+            PlannerConfig(
+                mode="legacy", accepted_breach_grade="B", place_uncontained_narrow=True,
+                implant_diameters_mm=(5.0, 4.0),
+            ),
+            grade="B", medial=0.0, lateral=0.0, craniocaudal=1.0,
+        )
+
+        screw, = screws
+        assert skipped == []
+        assert screw.diameter_mm == 4.0
+        assert screw.gertzbein_grade == "B"
+        assert screw.metrics["craniocaudal_breach_mm"] == 1.0
+        assert UNCONTAINED_NARROW_WARNING in screw.warnings
 
     @pytest.mark.parametrize("accepted,lateral,placed", [
         ("A", 0.0, True),
@@ -2183,7 +2199,7 @@ class TestNarrowPedicle:
             )
 
         target = planner._find_best_target(
-            entry, oriented_axis, body_center, label, diameter, None
+            entry, oriented_axis, body_center, label, diameter, None, side="left"
         )
         assert target is not None
         on_axis = planner._grader.grade(
@@ -2739,7 +2755,7 @@ def test_legacy_l5_length_uses_the_final_seated_ray(monkeypatch):
     entry = np.array([32.0, 54.99, 20.0])
     target = entry - np.array([0.0, 47.5, 0.0])
     monkeypatch.setattr(planner, "_find_entry_point", lambda *_: entry)
-    monkeypatch.setattr(planner, "_find_best_target", lambda *_: target)
+    monkeypatch.setattr(planner, "_find_best_target", lambda *_, **__: target)
 
     screw = planner.plan_screw(analysis, "left")
 
@@ -2854,7 +2870,7 @@ def test_legacy_finds_facet_safe_alternate_ray_in_l4_phantom():
     analysis = _make_analysis(label=28, name="L4")
     axis = np.array([0.0, 1.0, 0.0])
     entry = planner._find_entry_point(analysis.left_pedicle_center, axis, 28)
-    target = planner._find_best_target(entry, axis, analysis.vertebral_body_center, 28, 6.0)
+    target = planner._find_best_target(entry, axis, analysis.vertebral_body_center, 28, 6.0, side="left")
     head, tip = planner._seat_head_and_extend(entry, target, 6.0, 28, "left")
     assert facet_violation_grade(planner._grader, head, tip, 6.0, 28)[0] == 3
 
@@ -2880,7 +2896,7 @@ def test_s1_legacy_finds_a_converging_ray_when_original_search_prefers_divergenc
     )
     axis = np.array([0.0, 1.0, 0.0])
     entry = planner._find_entry_point(analysis.left_pedicle_center, axis, 26)
-    target = planner._find_best_target(entry, axis, analysis.vertebral_body_center, 26, 6.0)
+    target = planner._find_best_target(entry, axis, analysis.vertebral_body_center, 26, 6.0, side="left")
     assert planner._compute_convergence_angle(entry, target, "left") < 0.0
 
     screw = planner.plan_screw(analysis, "left")
@@ -2896,7 +2912,9 @@ def test_optimizer_preserves_width_policy_and_single_diameter_warning(monkeypatc
     from src.core.planner_config import PlannerConfig
     from src.core.trajectory_optimizer import Candidate
 
-    ct, mask = _make_bone_cylinder()
+    bone = np.zeros((40, 60, 60), dtype=np.uint8)
+    bone[8:33, 5:43, 10:50] = 27
+    ct, mask = _make_image(np.where(bone, 450, -50).astype(np.int16)), _make_image(bone)
     planner = AutoScrewPlanner(ct, mask, config=PlannerConfig(mode="optimizer"))
     analysis = _make_analysis(left_width=4.5 if recover_width else 8.5)
     if recover_width:
@@ -2915,6 +2933,7 @@ def test_optimizer_preserves_width_policy_and_single_diameter_warning(monkeypatc
 
     assert len(screws) == 1
     screw = screws[0]
+    assert screw.gertzbein_grade == "A"
     assert screw.metrics["pedicle_width_mm"] == analysis.left_pedicle_width
     assert screw.metrics["narrow_pedicle"] is False
     assert not any(w.startswith("Narrow pedicle") for w in screw.warnings)
@@ -2964,7 +2983,7 @@ def test_legacy_l5_prefers_its_in_window_ray():
     )
     axis = np.array([0., 1., 0.])
     entry = planner._find_entry_point(analysis.left_pedicle_center, axis, 27)
-    target = planner._find_best_target(entry, axis, analysis.vertebral_body_center, 27, 6.0)
+    target = planner._find_best_target(entry, axis, analysis.vertebral_body_center, 27, 6.0, side="left")
     assert planner._compute_convergence_angle(entry, target, "left") < 15.0
 
     screw = planner.plan_screw(analysis, "left")
@@ -2988,7 +3007,7 @@ def test_legacy_accepts_roundoff_at_configured_angle_maximum(monkeypatch):
 
     assert planner._find_best_target(
         entry, analysis.left_pedicle_axis, analysis.vertebral_body_center, 27, 4.0,
-        convergence_window=(15.0, 35.0),
+        convergence_window=(15.0, 35.0), side="left",
     ) is not None
 
 
@@ -3042,6 +3061,46 @@ def test_legacy_checks_prior_width_in_window_before_relaxing(monkeypatch):
     ]
 
 
+@pytest.mark.parametrize("comparison", ["sweeps", "widths"])
+def test_legacy_merges_relaxed_l5_facet_zero_and_one(monkeypatch, comparison):
+    bone = np.zeros((45, 65, 70), dtype=np.uint8)
+    bone[8:40, 8:55, 8:60] = 27
+    mask = sitk.GetImageFromArray(bone)
+    ct = sitk.GetImageFromArray(np.where(bone, 450, -50).astype(np.int16))
+    planner = AutoScrewPlanner(ct, mask, config=PlannerConfig(mode="legacy"))
+    analysis = _make_analysis(left_width=4.5)
+    if comparison == "widths":
+        analysis.legacy_pedicle_widths["left"] = 8.5
+
+    entry = np.array([40.0, 54.0, 20.0])
+
+    def planned(angle, facet_grade):
+        radians = np.radians(angle)
+        tip = entry - 30.0 * np.array([np.sin(radians), np.cos(radians), 0.0])
+        grade = planner._grader.grade(entry, tip, 4.5, 27, side="left")
+        assert (grade.grade, grade.breach_mm) == ("A", 0.0)
+        return _alignment_screw(
+            "L5", "left", angle, entry_lps=entry, target_lps=tip, length_mm=30.0,
+            diameter_mm=4.5, metrics={"facet_grade": facet_grade},
+        )
+
+    straight = planned(0.0, 0)
+    closer = planned(10.0, 1)
+
+    def plan(_analysis, _side, window=None, *, sizing, body_centered, **_kwargs):
+        if window is not None:
+            return None, "no match"
+        if comparison == "sweeps":
+            return (closer if body_centered else straight), None
+        if body_centered:
+            return None, "no match"
+        return (straight if sizing is analysis else closer), None
+
+    monkeypatch.setattr(planner, "_plan_legacy_screw", plan)
+
+    assert planner.plan_screw(analysis, "left") is closer
+
+
 @pytest.mark.parametrize("mode", ["legacy", "optimizer"])
 def test_s1_empty_target_window_sweeps_configured_nonnegative_angles(mode):
     from src.core.planner_config import PlannerConfig
@@ -3070,13 +3129,13 @@ def test_s1_empty_target_window_sweeps_configured_nonnegative_angles(mode):
 
 
 @pytest.mark.parametrize("mode", ["legacy", "optimizer"])
-def test_narrow_opt_in_keeps_contained_s1_ray_outside_the_window(mode):
+def test_narrow_opt_in_prefers_a_contained_s1_ray(mode):
     from src.core.auto_screw_planner import UNCONTAINED_NARROW_WARNING
     from src.core.planner_config import PlannerConfig
 
     z, y, x = np.ogrid[:45, :75, :75]
     corridor = ((y >= 11) & (y <= 63)
-                & ((x - (46 + 0.2 * (y - 55)))**2 + (z - 20)**2 <= 6.5**2))
+                & ((x - (46 + 0.12 * (y - 55)))**2 + (z - 20)**2 <= 4.0**2))
     mask = sitk.GetImageFromArray(np.where(corridor, 26, 0).astype(np.uint8))
     ct = sitk.GetImageFromArray(np.where(corridor, 450, -50).astype(np.int16))
     analysis = _make_analysis(
@@ -3090,7 +3149,181 @@ def test_narrow_opt_in_keeps_contained_s1_ray_outside_the_window(mode):
 
     assert len(screws) == 1
     screw = screws[0]
-    if mode == "legacy":
-        assert screw.convergence_angle == pytest.approx(15.07, abs=0.01)
+    relaxed = any(w.startswith("Convergence window relaxed") for w in screw.warnings)
+    assert 0.0 <= screw.convergence_angle < 20.0 and relaxed
     assert screw.gertzbein_grade == "A"
     assert UNCONTAINED_NARROW_WARNING not in screw.warnings
+
+
+@pytest.mark.parametrize("side, sign", [("left", 1), ("right", -1)])
+def test_legacy_target_search_uses_requested_side_across_midline(side, sign):
+    # Use a thoracic slab to isolate targeting. Its allowed angle range
+    # includes the slight divergence from a head across the midline.
+    bone = np.zeros((40, 60, 60), dtype=np.uint8)
+    bone[8:32, 5:51, 8:52] = 32
+    ct, mask = _make_image(np.where(bone, 500, -1000).astype(np.float32)), _make_image(bone)
+    planner = AutoScrewPlanner(ct, mask)
+    body = np.array([30.0, 20.0, 20.0])
+    entry = np.array([30.0 - sign * 0.25, 47.0, 20.0])
+    planner.TARGET_LATERAL_OFFSETS = (1.0,)
+
+    target = planner._find_best_target(entry, np.array([0., 1., 0.]), body, 32, 4.0, side=side)
+
+    assert target is not None
+    assert sign * (target[0] - body[0]) > 0.0
+
+
+@pytest.mark.parametrize("mode", ["legacy", "optimizer"])
+@pytest.mark.parametrize("uncertain", [False, True])
+def test_wide_corridor_can_fit_larger_screw_despite_low_width(mode, uncertain):
+    from src.core.planner_config import PlannerConfig
+
+    ct, mask = _make_bone_cylinder()
+    analysis = _make_analysis(left_width=4.5)
+    if uncertain:
+        analysis.width_flags["left"] = "implausible"
+    planner = AutoScrewPlanner(ct, mask, config=PlannerConfig(mode=mode))
+
+    screws = planner.plan_all([analysis], sides="left")
+
+    assert len(screws) == 1
+    assert screws[0].diameter_mm > 4.0
+    assert screws[0].gertzbein_grade == "A"
+    assert screws[0].metrics["narrow_pedicle"] is True
+
+
+def test_optimizer_retains_larger_valid_in_window_screw(monkeypatch):
+    from src.core import auto_screw_planner
+    from src.core.trajectory_optimizer import Candidate
+
+    bone = np.zeros((40, 60, 60), dtype=np.uint8)
+    bone[8:33, 5:43, 10:50] = 27
+    ct, mask = _make_image(np.where(bone, 450, -50).astype(np.int16)), _make_image(bone)
+    planner = AutoScrewPlanner(ct, mask)
+    analysis = _make_analysis()
+    entry = np.array([40.0, 42.0, 20.0])
+    tip = np.array([31.0, 12.0, 20.0])
+    angle = planner._compute_convergence_angle(entry, tip, "left")
+    candidate = Candidate(entry, tip, np.linalg.norm(tip - entry), 6.0, 0, 1, 450,
+                          angle, 0, 1, facet_grade=2)
+    legacy = _alignment_screw("L5", "left", 20.0, diameter_mm=4.0,
+                              metrics={"facet_grade": 2}, confidence=2.0)
+    monkeypatch.setattr(auto_screw_planner, "optimize_screw", lambda *args, **kwargs: [candidate])
+    monkeypatch.setattr(auto_screw_planner, "facet_violation_grade", lambda *_: (2, "facet"))
+    compare = Mock(return_value=(legacy, None))
+    monkeypatch.setattr(planner, "_plan_screw", compare)
+
+    screws = planner.plan_all([analysis], sides="left")
+
+    assert len(screws) == 1
+    assert 15.0 <= screws[0].convergence_angle <= 35.0
+    assert screws[0].gertzbein_grade == "A"
+    assert screws[0].metrics["facet_grade"] == 2
+    assert screws[0].diameter_mm == 6.0
+    compare.assert_called_once_with(analysis, "left")
+
+
+def test_legacy_narrow_failure_reports_missing_target_at_minimum_diameter(monkeypatch):
+    ct, mask = _make_bone_cylinder()
+    config = PlannerConfig(mode="legacy", implant_diameters_mm=(4.0, 6.0))
+    planner = AutoScrewPlanner(ct, mask, config=config)
+    analysis = _make_analysis(left_width=4.5)
+
+    def entry_targets(entry, _axis, _center, _body, _label, _side, diameter, *_args):
+        if diameter == 6.0:
+            yield entry, np.array([35., 10., 20.]), 0.0
+
+    monkeypatch.setattr(planner, "_legacy_entry_targets", entry_targets)
+    monkeypatch.setattr(planner._grader, "grade", lambda *a, **kw: GradeResult(
+        "B", 1.0, 0.0, 27, 450.0, 400.0,
+    ))
+
+    screw, reason = planner._plan_screw(analysis, "left")
+
+    assert screw is None
+    assert "no left target point" in reason
+    assert "minimum catalogue diameter (4.0 mm)" in reason
+
+
+@pytest.mark.parametrize("comparison", ["legacy", "prior_width", "construct"])
+def test_plan_all_preserves_relaxed_l5_window_distance(monkeypatch, comparison):
+    from src.core import auto_screw_planner
+    from src.core.trajectory_optimizer import Candidate
+
+    planner = AutoScrewPlanner(*_make_bone_cylinder())
+    analysis = _make_analysis(left_width=4.5)
+    if comparison == "prior_width":
+        analysis.legacy_pedicle_widths["left"] = 8.5
+    entry = np.array([40.0, 42.0, 20.0])
+
+    def candidate(angle, diameter, score):
+        radians = np.radians(angle)
+        tip = entry - 30.0 * np.array([np.sin(radians), np.cos(radians), 0.0])
+        return Candidate(entry, tip, 30.0, diameter, 0.0, 1.0, 450.0, angle, 0.0, score)
+
+    straight = candidate(0.0, 6.0, 2.0)
+    closer = candidate(2.5, 6.0 if comparison == "construct" else 5.5, 1.9)
+
+    def optimize(_grader, sizing, *_args, **_kwargs):
+        if comparison == "construct":
+            return [closer, straight]
+        return [straight if sizing is analysis else closer]
+
+    def finalise(_analysis, side, pick, **_kwargs):
+        return _alignment_screw(
+            "L5", side, pick.convergence_deg, diameter_mm=pick.diameter,
+            metrics={"facet_grade": 0},
+        ), None
+
+    monkeypatch.setattr(auto_screw_planner, "optimize_screw", optimize)
+    monkeypatch.setattr(planner, "_screw_from_candidate", finalise)
+    legacy = finalise(analysis, "left", closer)[0] if comparison == "legacy" else None
+    monkeypatch.setattr(planner, "_plan_screw", lambda *_: (legacy, None))
+
+    screw, = planner.plan_all([analysis], sides="left")
+
+    assert screw.convergence_angle == pytest.approx(2.5)
+    assert screw.diameter_mm == closer.diameter
+
+
+@pytest.mark.parametrize("comparison", ["sweeps", "widths"])
+def test_narrow_opt_in_merges_l5_facet_zero_and_one(monkeypatch, comparison):
+    from src.core.auto_screw_planner import UNCONTAINED_NARROW_WARNING
+
+    bone = np.zeros((45, 65, 70), dtype=np.uint8)
+    bone[18:22, 8:55, 8:60] = 27
+    bone[23, 48, 47] = 28
+    mask = sitk.GetImageFromArray(bone)
+    ct = sitk.GetImageFromArray(np.where(bone, 450, -50).astype(np.int16))
+    analysis = _make_analysis(left_width=4.5)
+    if comparison == "widths":
+        analysis.legacy_pedicle_widths["left"] = 25.0
+    config = PlannerConfig(
+        mode="legacy", accepted_breach_grade="B", place_uncontained_narrow=True,
+        implant_diameters_mm=(4.0,), implant_lengths_mm=(30.0,),
+    )
+    planner = AutoScrewPlanner(ct, mask, config=config)
+    width_candidates = iter((False, True))
+
+    def targets(_entry, _axis, _center, _body, _label, _side, _diameter,
+                _normal, window, narrow, body_centered):
+        if window is not None:
+            return
+        assert narrow
+        if comparison == "widths" and body_centered:
+            return
+        closer = body_centered if comparison == "sweeps" else next(width_candidates)
+        head = np.array([48.0 if closer else 39.0, 54.0, 20.0])
+        angle = np.radians(10.0 if closer else 0.0)
+        yield head, head - 30.0 * np.array([np.sin(angle), np.cos(angle), 0.0]), 0.0
+
+    monkeypatch.setattr(planner, "_legacy_entry_targets", targets)
+    screws = planner.plan_all([analysis], sides="left")
+
+    assert len(screws) == 1
+    screw = screws[0]
+    assert (screw.gertzbein_grade, screw.breach_mm) == ("B", 1.0)
+    assert screw.metrics["medial_breach_mm"] == screw.metrics["lateral_breach_mm"] == 0.0
+    assert UNCONTAINED_NARROW_WARNING in screw.warnings
+    assert screw.convergence_angle == pytest.approx(10.0)
+    assert screw.metrics["facet_grade"] == 1

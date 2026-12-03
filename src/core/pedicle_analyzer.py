@@ -368,9 +368,9 @@ class PedicleAnalyzer:
     MAX_AXIS_TILT_RATIO: float = 0.7
     #: S1 axes converge toward the promontory within this range (deg).
     S1_CONVERGENCE_RANGE_DEG = (20.0, 40.0)
-    #: Half-width of the midline band that locates the S1 anterior cortex (mm).
-    S1_MIDLINE_BAND_MM = 10.0
-    #: S1 targets sit this far behind the midline anterior cortex (mm).
+    #: Lateral half-width of each target's anterior-wall search (mm).
+    S1_TARGET_X_BAND_MM = 5.0
+    #: S1 targets sit this far behind the local anterior cortex (mm).
     S1_TARGET_INSET_MM = 5.0
     #: Shortest and longest unbroken S1 bone run that counts as a corridor (mm).
     S1_MIN_CORRIDOR_MM = 30.0
@@ -1035,7 +1035,7 @@ class PedicleAnalyzer:
                 ]
             )
         )
-        width_edt_mm, legacy_edt_mm = self._inscribed_widths_mm(coords[:, [0, 2]], (sz, sx))
+        width_edt_mm = self._inscribed_width_mm(coords[:, [0, 2]], (sz, sx))
         width_mm = width_edt_mm
         width_lower_bound_mm = min(width_extent_mm, width_edt_mm)
         center = self._continuous_ijk_to_lps(
@@ -1060,7 +1060,7 @@ class PedicleAnalyzer:
             "axis_lps": axis,
             "width_mm": width_mm,
             "width_lower_bound_mm": width_lower_bound_mm,
-            "legacy_width_mm": max(width_extent_mm, legacy_edt_mm),
+            "legacy_width_mm": max(width_extent_mm, width_edt_mm),
             "height_mm": height_mm,
             "isthmus_j": isthmus_j,
             "inferior_medial_lps": self._inferior_medial_corner_lps(
@@ -1251,51 +1251,32 @@ class PedicleAnalyzer:
         coords_zx: np.ndarray,
         sampling: Tuple[float, float],
     ) -> Tuple[float, float]:
-        """The largest inscribed diameter of one cross-section, in mm.
+        """Largest circular corridor and longest vertical chord, in mm.
 
-        ``coords_zx`` are the component's ``(z, x)`` voxel indices and
-        ``sampling`` their ``(sz, sx)`` spacing.  The component is rasterised
-        into its own bounding box padded by one background voxel on every
-        side, so the transform measures the distance to the real boundary
-        rather than to the edge of the array.
+        Measure to voxel faces on a half-voxel grid. Every nearest point on
+        a background voxel is a face point or a corner on this grid. Keep
+        candidate circle centres at voxel centres for a conservative width.
+        The vertical chord is measured separately through consecutive
+        foreground voxels in one column.
         """
-        # The transform measures to the *centre* of the nearest background
-        # voxel rather than to the boundary it shares with the foreground, so
-        # twice the largest radius over-reads by one voxel.  Subtracting one
-        # in-plane voxel makes an odd-voxel width exact and leaves an
-        # even-voxel width one voxel short.
-        lo = coords_zx.min(axis=0)
-        local = coords_zx - lo
-        section = np.zeros(
-            tuple(int(n) + 2 for n in local.max(axis=0) + 1), dtype=bool
-        )
-        section[local[:, 0] + 1, local[:, 1] + 1] = True
-        if sampling[0] == sampling[1]:
-            distances = ndi.distance_transform_edt(section, sampling=sampling)
-            width = max(0.0, 2.0 * float(distances.max()) - sampling[1])
-            return width, width
-        distances = ndi.distance_transform_edt(section, sampling=sampling)
-        radius = float(distances.max())
-        peaks = np.argwhere(distances == radius)
+        local = coords_zx - coords_zx.min(axis=0)
+        section = np.zeros(tuple(local.max(axis=0) + 1), dtype=bool)
+        section[local[:, 0], local[:, 1]] = True
 
-        # The nearest-feature transform reports only one background voxel.
-        # Inspect the equal-distance shell so a tie cannot hide the coarser axis.
+        padded = np.pad(section, 1)
+        background = np.zeros(tuple(2 * n - 1 for n in padded.shape), dtype=bool)
+        background[::2, ::2] = ~padded
+        background = ndi.maximum_filter(background, size=3)
         sz, sx = sampling
-        z_limit = int(np.ceil(radius / sz))
-        dz = np.arange(-z_limit, z_limit + 1)
-        dx = np.rint(np.sqrt(np.maximum(0.0, radius**2 - (dz * sz)**2)) / sx).astype(int)
-        on_shell = np.isclose(np.hypot(dz * sz, dx * sx), radius, rtol=0.0, atol=1e-9)
-        offsets = np.column_stack((np.tile(dz[on_shell], 2), np.r_[dx[on_shell], -dx[on_shell]]))
-        neighbours = peaks[:, None, :] + offsets[None, :, :]
-        valid = ((neighbours >= 0) & (neighbours < section.shape)).all(axis=2)
-        background = np.zeros(valid.shape, dtype=bool)
-        background[valid] = ~section[tuple(neighbours[valid].T)]
-        physical_offsets = np.abs(offsets * sampling)
-        limiting = physical_offsets >= physical_offsets.max(axis=1, keepdims=True) - 1e-9
-        limiting_axes = limiting[background.any(axis=0)].any(axis=0)
-        correction = max(spacing for spacing, used in zip(sampling, limiting_axes, strict=True)
-                         if used)
-        return max(0.0, 2.0 * radius - correction), max(0.0, 2.0 * radius - sx)
+        distances = ndi.distance_transform_edt(~background, sampling=(sz / 2, sx / 2))
+        radius = distances[::2, ::2].max()
+
+        runs = np.zeros(section.shape[1], dtype=int)
+        longest = 0
+        for row in section:
+            runs = np.where(row, runs + 1, 0)
+            longest = max(longest, int(runs.max()))
+        return 2.0 * float(radius), longest * sz
 
     @staticmethod
     def _track_candidate(
@@ -1488,7 +1469,7 @@ class PedicleAnalyzer:
                 ]
             )
         )
-        width_edt_mm, legacy_edt_mm = self._inscribed_widths_mm(coords, (sz, sx))
+        width_edt_mm = self._inscribed_width_mm(coords, (sz, sx))
         width_mm = width_edt_mm
         width_lower_bound_mm = min(width_extent_mm, width_edt_mm)
         center = self._continuous_ijk_to_lps(
@@ -1526,7 +1507,7 @@ class PedicleAnalyzer:
             "axis_lps": axis,
             "width_mm": width_mm,
             "width_lower_bound_mm": width_lower_bound_mm,
-            "legacy_width_mm": max(width_extent_mm, legacy_edt_mm),
+            "legacy_width_mm": max(width_extent_mm, width_edt_mm),
             "height_mm": height_mm,
             "isthmus_j": int(isthmus_j),
             "inferior_medial_lps": self._inferior_medial_corner_lps(
@@ -1634,13 +1615,14 @@ class PedicleAnalyzer:
         on the ala; following either lands the entry on the midline or finds
         no corridor at all.  An S1 screw runs from the dorsal surface through
         the pedicle, converging 20-40 deg, parallel to the upper endplate, to
-        the anterior cortex near the midline.  Lines of that family are cast
-        back from targets just behind the midline anterior cortex.  Among those
+        the anterior cortex near the midline. Lines of that family are cast
+        back from targets just behind the local anterior cortex. Among those
         with an unbroken S1 bone run of at least ``S1_MIN_CORRIDOR_MM``, the
-        one with the most bone clearance (twice the smallest distance to the
-        bone surface along it) sets this side's centre (on the run, so the
-        entry ray starts in bone), posterior axis and width.  A side without
-        such a run keeps what it had, as does a side no search found.  An
+        one with the largest minimum core clearance sets this side's centre
+        and posterior axis. Its width uses the lower quartile of the core
+        clearance samples, so a brief endplate graze has less influence.
+        A side without such a run keeps what it had, as does a side no search
+        found. An
         endplate steeper than 45 deg along a line is not trusted for that
         line, which then stays in the axial plane.
         """
@@ -1648,14 +1630,10 @@ class PedicleAnalyzer:
         if result.vertebra.label != 26 or body is None:
             return
         body = np.asarray(body, dtype=np.float64)
-        points = self._indices_to_lps(np.argwhere(binary))
-        band = points[
-            (np.abs(points[:, 0] - body[0]) <= self.S1_MIDLINE_BAND_MM)
-            & (np.abs(points[:, 2] - body[2]) <= self.S1_MIDLINE_BAND_MM)
-        ]
-        if band.size == 0:
+        bone_idx = np.argwhere(binary)
+        if not bone_idx.size:
             return
-        front_y = float(band[:, 1].min())  # anterior cortex at the midline (LPS -Y)
+        points = self._indices_to_lps(bone_idx)
         normal = result.upper_endplate_normal
         normal = None if normal is None else np.asarray(normal, dtype=np.float64)
         direction = np.asarray(self._mask_image.GetDirection(), dtype=np.float64).reshape(3, 3)
@@ -1665,7 +1643,6 @@ class PedicleAnalyzer:
         step = 0.5 * float(min(self._spacing))
         steps = np.arange(0.0, self.S1_MAX_CORRIDOR_MM, step)
         trim = int(round(self.S1_END_TRIM_MM / step))
-        bone_idx = np.argwhere(binary)
         lo, hi = bone_idx.min(axis=0), bone_idx.max(axis=0) + 1
         # One background voxel all round: EDT treats the array edge as bone.
         crop = np.pad(binary[lo[0]:hi[0], lo[1]:hi[1], lo[2]:hi[2]], 1)
@@ -1674,8 +1651,8 @@ class PedicleAnalyzer:
             crop, sampling=tuple(float(v) for v in np.asarray(self._spacing)[::-1]),
         )
 
-        def corridor(target: np.ndarray, anterior: np.ndarray) -> Tuple[float, float]:
-            """(unbroken bone run, clearance over it) along -anterior from target."""
+        def corridor(target: np.ndarray, anterior: np.ndarray) -> Tuple[float, np.ndarray]:
+            """Return the unbroken run length and its core clearance samples."""
             ijk = np.rint((target - steps[:, None] * anterior - origin) @ to_index).astype(int)
             zyx = ijk[:, ::-1] - lo_zyx
             inside = np.all((zyx >= 0) & (zyx < crop.shape), axis=1)
@@ -1685,13 +1662,25 @@ class PedicleAnalyzer:
             run = int(miss[0]) if miss.size else len(steps)
             # The ends sit on the anterior and dorsal cortex, thin by definition.
             core = width[trim:max(run - trim, 0)]
-            return float(steps[run - 1]) if run else 0.0, float(core.min()) if core.size else 0.0
+            return float(steps[run - 1]) if run else 0.0, core
 
         low, high = self.S1_CONVERGENCE_RANGE_DEG
+        height_band = max(2.0, self._spacing[2])
         for side in ("left", "right"):
             if self._recorded_center(result, side) is None:
                 continue  # a side no search found stays missing
             sign = 1.0 if side == "left" else -1.0  # patient left is +X
+            targets = []
+            for lateral in (0.0, 3.0, 6.0):
+                x = body[0] + sign * lateral
+                column = points[np.abs(points[:, 0] - x) <= self.S1_TARGET_X_BAND_MM]
+                for dz in np.arange(-4.0, 8.1, 2.0):
+                    z = body[2] + dz
+                    near = column[np.abs(column[:, 2] - z) <= height_band]
+                    if near.size:
+                        front_y = float(near[:, 1].min())
+                        targets.append(np.array([x, front_y + self.S1_TARGET_INSET_MM, z]))
+
             best = None
             for angle in np.arange(low, high + 1e-6, 2.5):
                 anterior = np.array([-sign * math.tan(math.radians(angle)), -1.0, 0.0])
@@ -1700,25 +1689,19 @@ class PedicleAnalyzer:
                     if abs(anterior[2]) > math.hypot(anterior[0], anterior[1]):
                         anterior[2] = 0.0  # endplate too steep to trust: stay axial
                 anterior /= np.linalg.norm(anterior)
-                for lateral in (0.0, 3.0, 6.0):
-                    for dz in np.arange(-4.0, 8.1, 2.0):
-                        target = np.array([
-                            body[0] + sign * lateral,
-                            front_y + self.S1_TARGET_INSET_MM,
-                            body[2] + dz,
-                        ])
-                        run, clearance = corridor(target, anterior)
-                        if run < self.S1_MIN_CORRIDOR_MM:
-                            continue
-                        key = (clearance, run, -abs(angle - 30.0))
-                        if best is None or key > best[0]:
-                            best = (key, target, anterior)
+                for target in targets:
+                    run, core = corridor(target, anterior)
+                    if run < self.S1_MIN_CORRIDOR_MM or not core.size:
+                        continue
+                    key = (float(core.min()), run, -abs(angle - 30.0))
+                    if best is None or key > best[0]:
+                        best = (key, target, anterior, core)
             if best is None:
                 continue
-            (clearance, run, _), target, anterior = best
+            (minimum, run, _), target, anterior, core = best
             setattr(result, f"{side}_pedicle_center", target - anterior * (0.7 * run))
-            setattr(result, f"{side}_pedicle_width", clearance)
-            setattr(result, f"{side}_width_lower_bound_mm", clearance)
+            setattr(result, f"{side}_pedicle_width", float(np.percentile(core, 25)))
+            setattr(result, f"{side}_width_lower_bound_mm", minimum)
             # The isthmus width belonged to the old centre; do not recheck with it.
             result.legacy_pedicle_widths.pop(side, None)
             setattr(result, f"{side}_pedicle_axis", -anterior)

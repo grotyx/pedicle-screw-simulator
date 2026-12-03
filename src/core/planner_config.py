@@ -42,27 +42,24 @@ def _default_weights() -> "OptimizerWeights":
 class PlannerConfig:
     pedicle_fill_ratio: float = PEDICLE_FILL_RATIO
     #: Cortical clearance the planner keeps on each side of the screw.  The
-    #: default is 0 mm: a clearance that drops a whole pedicle side is a policy,
-    #: not a measurement, and the surgeon-facing rule is now "place the smallest
-    #: screw and mark the level".  The spin box still lets it be raised.
+    #: default is 0 mm. The planning controls let the user raise it.
     wall_clearance_mm: float = 0.0
     anterior_margin_mm: float = ANTERIOR_SAFETY_MARGIN_MM
     max_convergence_deg: float = 35.0
     min_convergence_deg: float = -5.0
     #: Measured pedicle width below which a side is planned under the
-    #: narrow-pedicle policy: smallest implant, medial wall protected, level
-    #: marked red.
+    #: narrow-pedicle policy: wider entry search, medial wall protected,
+    #: level marked red.
     narrow_pedicle_mm: float = 5.0
     #: Worst Gertzbein grade automatic planning may accept, one of
     #: :data:`ACCEPTED_BREACH_GRADES`.  "A" -- no cortical breach at all -- is
     #: the default; accepting a breach is the user's explicit choice.  On a
-    #: narrow side only a lateral (in-out-in) breach is ever accepted, and
-    #: nowhere is a medial (canal-side) one.
+    #: narrow side permits a lateral (in-out-in) breach or the explicit
+    #: legacy craniocaudal exception below. All sides reject medial breach.
     accepted_breach_grade: str = "A"
-    #: Let the legacy fallback place a narrow side's smallest screw even when
-    #: its best trajectory is not contained (a breach beyond
-    #: :attr:`accepted_breach_grade`, or any medial or craniocaudal breach).
-    #: Off by default: such a side is left unplanned with a reason.
+    #: Let the legacy fallback place the smallest narrow screw with a
+    #: craniocaudal breach within :attr:`accepted_breach_grade` and the
+    #: configured medial clearance. Off by default.
     place_uncontained_narrow: bool = False
     implant_lengths_mm: Tuple[float, ...] = IMPLANT_LENGTHS_MM
     implant_diameters_mm: Tuple[float, ...] = IMPLANT_DIAMETERS_MM

@@ -1822,12 +1822,12 @@ def test_attached_transverse_process_does_not_inflate_inscribed_width(method):
     assert found["width_lower_bound_mm"] <= found["width_mm"]
 
 
-def test_inscribed_width_corrects_along_the_limiting_axis():
+def test_inscribed_lateral_width_respects_z_thickness():
     section = np.argwhere(np.ones((3, 25), dtype=bool))
     assert PedicleAnalyzer._inscribed_width_mm(section, (2.0, 0.5)) == pytest.approx(6.0)
 
 
-def test_inscribed_width_uses_larger_spacing_at_a_boundary_tie():
+def test_inscribed_lateral_width_respects_voxel_faces_at_a_boundary_tie():
     section = np.argwhere(np.ones((3, 7), dtype=bool))
     assert PedicleAnalyzer._inscribed_width_mm(section, (2.0, 1.0)) == pytest.approx(6.0)
 
@@ -1875,7 +1875,7 @@ def test_s1_axes_aim_at_promontory_not_sacral_ala():
         # Width is the corridor's bone clearance, not the lamina it started on.
         width = getattr(result, f"{side}_pedicle_width")
         assert 4.0 <= width <= 11.0
-        assert getattr(result, f"{side}_width_lower_bound_mm") == width
+        assert 0.0 < getattr(result, f"{side}_width_lower_bound_mm") <= width
 
 
 def test_s1_axis_aiming_leaves_lumbar_levels_alone():
@@ -1951,3 +1951,40 @@ def test_s1_aiming_does_not_step_over_a_one_voxel_gap():
     result = _s1_corridor_case(arr, spacing=(1.0, 0.25, 1.0))
     for side, x in (("left", 43.0), ("right", 37.0)):
         np.testing.assert_allclose(getattr(result, f"{side}_pedicle_center"), [x, 46.0 * 0.25, 20.0])
+
+
+def test_s1_aiming_finds_a_corridor_behind_a_tilted_front_wall():
+    arr = np.zeros((40, 80, 80), dtype=np.uint8)
+    for z in range(10, 30):
+        arr[z, 25 + 2 * (z - 16):70, 8:73] = 26
+
+    # At 2 mm slice spacing, the band's anterior voxel is at z index 15.
+    # Its 5 mm inset is still anterior to all the old target heights.
+    result = _s1_corridor_case(arr, spacing=(1.0, 1.0, 2.0))
+
+    for side in ("left", "right"):
+        assert 20.0 <= _convergence_deg(getattr(result, f"{side}_pedicle_axis")) <= 40.0
+        assert getattr(result, f"{side}_pedicle_width") > 5.0
+        assert side not in result.legacy_pedicle_widths
+
+
+def test_inscribed_diameters_keep_lateral_and_vertical_corrections_separate():
+    section = np.argwhere(np.ones((5, 7), dtype=bool))
+    lateral, vertical = PedicleAnalyzer._inscribed_widths_mm(section, (2.0, 1.0))
+    assert lateral == pytest.approx(7.0)
+    assert vertical == pytest.approx(10.0)
+
+
+def test_s1_core_width_resists_a_one_slice_endplate_graze():
+    arr = np.zeros((40, 80, 80), dtype=np.uint8)
+    arr[10:30, 10:68, 8:73] = 26
+    # Higher target rays hit the notch. The lowest target passes one 2 mm
+    # slice below it, so the minimum sampled diameter is 4 mm.
+    arr[19:, 35, :] = 0
+
+    result = _s1_corridor_case(arr, spacing=(1.0, 1.0, 2.0))
+
+    for side in ("left", "right"):
+        assert getattr(result, f"{side}_pedicle_center")[2] == pytest.approx(36.0)
+        assert getattr(result, f"{side}_width_lower_bound_mm") == pytest.approx(4.0)
+        assert getattr(result, f"{side}_pedicle_width") > 5.0

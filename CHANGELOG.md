@@ -29,19 +29,46 @@ current version; every other place the version appears is derived from it.
   the target range carries a Safety warning. CBT is exempt because it
   diverges laterally by design.
 - Uncontained narrow screws allowed by the placement option are considered
-  only after exhausting trajectories that pass the narrow rule.
+  only after exhausting trajectories that pass the narrow rule. The option
+  allows a craniocaudal breach within the selected grade at the smallest
+  catalogue diameter, with the required medial clearance.
 - L5 length targets 80% of the estimated body depth intersected by the
   seated trajectory, with the longest feasible length as the fallback.
-- S1 corridors aim at the promontory. The S1 pedicle centre, axis and width
-  come from the line with the most bone clearance that runs from the dorsal
-  surface to just behind the midline anterior cortex, converging 20–40° and
-  parallel to the upper endplate. The isthmus search often settled on the
-  lamina behind the canal, with an axis along the ala. A side without such
-  a line keeps its isthmus result.
+- S1 corridors aim at the promontory using the local anterior cortex.
+  A side without a suitable corridor keeps its isthmus result.
 - The "High convergence angle" review flag starts above 40° at S1 (30°
   elsewhere), since 30–40° is routine for an S1 screw.
 
 ### Fixed
+
+- Traditional planning reuses identical grading results across sweeps, entry
+  grids and width checks. When placing an uncontained narrow screw is enabled,
+  competing candidates are ranked by facet tier (0 and 1 share a tier),
+  screw grade, breach distance, distance to the target angle range, and diameter.
+- Relaxed L5 and S1 convergence ranks distance to the target window ahead of
+  diameter and score after facet tier, breach grade and breach distance.
+  Legacy treats facet grades 0 and 1 as one tier across sweeps and width
+  checks. The optimizer compares distinct directions after choosing a
+  catalogue length for each ray.
+- Traditional planning steps down from the recommended diameter to the
+  catalogue minimum. A narrow or uncertain width widens the entry search and
+  starts at the level preset. The planner retains a larger feasible optimizer
+  result in the preferred convergence window when legacy offers a smaller
+  result with the same safety priority.
+- S1 targets use the local anterior wall at each height and lateral position.
+  The width uses the lower quartile of core clearance to reduce the influence
+  of a brief endplate graze. Legacy target search follows the requested side.
+- For normal-width pedicles, the Optimizer searches a ±3 mm entry grid
+  when the default grid yields no facet grade 0–1 trajectory in the preferred
+  convergence window, then compares the fallback results from both grids.
+  A failed search preserves the divergence reason when a rejected diverging
+  trajectory passes the other feasibility checks. The Optimizer verifies the
+  single-screw grade and wall clearance before
+  exhausting facet tiers or relaxing the endplate band. Within the same
+  facet and convergence tier, both planners prefer better grades and smaller
+  breaches before larger diameters.
+- Anisotropic isthmus width measures circular clearance to voxel faces.
+  Vertical extent is measured separately along foreground columns.
 
 - Coronal and pedicle subregion widths use the isthmus's inscribed diameter,
   so an attached transverse process cannot inflate the width to its bounding

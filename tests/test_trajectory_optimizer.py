@@ -24,7 +24,6 @@ from src.core.trajectory_optimizer import (
     DEFAULT_WEIGHTS,
     ENDPLATE_BAND_RELAXED_PREFIX,
     MAX_CONVERGENCE_RECENTRE_DEG,
-    MAX_DIAMETER_STEPS,
     SAFETY_CAP_MM,
     TIP_MARGIN_RELIEF_MM,
     TIP_SEGMENT_MM,
@@ -32,6 +31,7 @@ from src.core.trajectory_optimizer import (
     _seat_entries,
     _trajectory_angles,
     anterior_margin_clear,
+    dorsal_approach_clear,
     endplate_band_relaxed_warning,
     generate_candidates,
     make_planner,
@@ -139,7 +139,7 @@ def test_seated_entry_lies_on_corridor_surface():
 
 
 def test_buried_entry_on_arch_phantom_is_rejected():
-    """Nothing under the arch phantom's lamina is reachable by a drill.
+    """Reject buried entries while allowing reachable smaller trajectories.
 
     The arch touches the pedicle only along a line, with air beneath it
     elsewhere.  Heads are now seated on the first surface each trajectory meets
@@ -155,7 +155,16 @@ def test_buried_entry_on_arch_phantom_is_rejected():
     generate_candidates(grader, analysis, "left", PlannerConfig(), diagnostics=diagnostics)
 
     assert diagnostics["occluded_entries"] > 0
-    assert optimize_screw(grader, analysis, "left", PlannerConfig()) == []
+    ranked = optimize_screw(grader, analysis, "left", PlannerConfig())
+    assert ranked and ranked[0].diameter == pytest.approx(5.0)
+    for candidate in ranked:
+        direction = (candidate.target - candidate.entry) / candidate.length
+        assert dorsal_approach_clear(grader, candidate.entry[None, :], direction[None, :], LABEL)[0]
+        grade = grader.grade(
+            candidate.entry, candidate.target, candidate.diameter, LABEL,
+            side="left", entry_zone_mm=ENTRY_ZONE_MM,
+        )
+        assert grade is not None and grade.grade == "A"
 
 
 def test_best_candidate_reaches_the_posterior_cortex():
@@ -169,27 +178,27 @@ def test_best_candidate_reaches_the_posterior_cortex():
 
 
 # --------------------------------------------------------------- runtime bound
-def test_optimizer_bounds_runtime_and_caps_diameter_step_down():
-    """An impossible anterior margin must fail fast, not walk the whole catalogue.
+def test_optimizer_bounds_runtime_and_exhausts_catalogue(monkeypatch):
+    """The impossible anterior margin rejects every diameter before batch grading."""
+    from src.core import trajectory_optimizer
 
-    Only 45 mm screws, each keeping 15 mm of bone ahead of its tip, needs a
-    60 mm corridor this phantom does not have -- yet every 45 mm candidate still
-    ends inside the vertebra, so each diameter is genuinely graded and rejected.
-    The margin alone used to be enough, while it was demanded of the tip's
-    surface in every direction; measured along the screw, a short screw can
-    keep 15 mm ahead of it.
-    """
     ct, mask, analysis = _setup()
-    analysis.left_pedicle_width = 9.0  # Explicit diameter fixture for this test.
+    analysis.left_pedicle_width = 9.0
     grader = ScrewGrader(mask, ct)
     tried = []
-    graded = grader.evaluate_batch
+    generated = trajectory_optimizer.generate_candidates
 
-    def counting(entries, targets, diameter, label, side=None, **kwargs):
-        tried.append(diameter)
-        return graded(entries, targets, diameter, label, side=side, **kwargs)
+    def counting(*args, corridor_radius_mm, entry_grid_mm, body_convergence_window, **kwargs):
+        tried.append((corridor_radius_mm * 2, entry_grid_mm, body_convergence_window))
+        return generated(
+            *args, corridor_radius_mm=corridor_radius_mm, entry_grid_mm=entry_grid_mm,
+            body_convergence_window=body_convergence_window, **kwargs
+        )
 
-    grader.evaluate_batch = counting
+    monkeypatch.setattr(trajectory_optimizer, "generate_candidates", counting)
+    monkeypatch.setattr(grader, "evaluate_batch", lambda *args, **kwargs: pytest.fail(
+        "An anterior-margin failure reached batch cylinder grading"
+    ))
     started = time.perf_counter()
     result = optimize_screw(
         grader, analysis, "left",
@@ -198,11 +207,13 @@ def test_optimizer_bounds_runtime_and_caps_diameter_step_down():
     elapsed = time.perf_counter() - started
 
     assert result == []
-    # An order-of-magnitude regression guard, not a benchmark: the measured
-    # runtime is ~3.2 s locally and a shared CI runner is slower still.
     assert elapsed <= 10.0, f"optimize_screw took {elapsed:.2f} s"
-    assert len(set(tried)) == MAX_DIAMETER_STEPS + 1
-    assert sorted(set(tried), reverse=True) == [6.5, 6.0, 5.5]
+    assert tried == [
+        (diameter, grid, window)
+        for grid in (trajectory_optimizer.DEFAULT_ENTRY_GRID_MM, trajectory_optimizer.NARROW_ENTRY_GRID_MM)
+        for window in (None, (0.0, 35.0))
+        for diameter in (6.5, 6.0, 5.5, 5.0, 4.5, 4.0)
+    ]
 
 
 def test_tip_margin_rejects_trajectories_without_anterior_clearance():
@@ -293,7 +304,7 @@ def test_diameter_steps_down_when_recommendation_does_not_fit():
     assert recommended == 6.5
     best = optimize_screw(grader, analysis, "left", PlannerConfig())[0]
     assert best.diameter == 6.0
-    assert "Diameter reduced from 6.5 to 6.0 mm for cortical containment" in best.warnings
+    assert "Diameter reduced from 6.5 to 6.0 mm after trajectory checks" in best.warnings
 
 
 def test_right_side_convergence_is_mirrored():
@@ -437,7 +448,7 @@ def test_the_narrow_mode_protects_the_medial_wall(side):
 
     assert ranked
     best = ranked[0]
-    assert best.diameter == pytest.approx(4.0)          # no step-down for a narrow side
+    assert best.diameter == pytest.approx(4.5)
     assert best.medial_breach_mm == 0.0
     assert best.craniocaudal_breach_mm == 0.0
     assert 0.0 < best.lateral_breach_mm < config.lateral_breach_limit_mm
@@ -474,12 +485,13 @@ def test_every_narrow_candidate_respects_the_accepted_grade():
     ct, mask, analysis = _stepped_narrow_setup()
     grader = ScrewGrader(mask, ct)
 
+    # Candidate counts isolate the breach cap at one fixed diameter.
     ranked = {
         grade: optimize_screw(
             grader,
             analysis,
             "left",
-            PlannerConfig(accepted_breach_grade=grade),
+            PlannerConfig(accepted_breach_grade=grade, implant_diameters_mm=(4.0,)),
             narrow=True,
             top_k=100000,
         )
@@ -574,28 +586,16 @@ def test_the_lateral_term_prefers_the_smaller_breach():
     assert ranked[1].components["lateral"] == pytest.approx(0.25)
 
 
-def test_a_narrow_side_is_planned_at_the_minimum_diameter():
-    """An implausible width flags a side narrow even when it reads far too wide.
-
-    ``_is_narrow_side`` fires on ``width_flags`` alone, so a 25 mm "measurement"
-    reaches the narrow path with a level recommendation of a full-size screw.
-    The relaxed feasibility rule must never be handed that screw: the narrow
-    policy is the smallest implant, exactly as the legacy planner does it.
-    """
+def test_an_implausibly_wide_measurement_uses_the_level_preset():
     ct, mask, analysis = _setup()
     grader = ScrewGrader(mask, ct)
-    planner = make_planner(grader, PlannerConfig())
     analysis.left_pedicle_width = 25.0
     analysis.width_flags["left"] = "implausible"
-    assert planner._compute_diameter(25.0, analysis.vertebra.name) > 4.0
 
     ranked = optimize_screw(grader, analysis, "left", PlannerConfig(), narrow=True)
 
     assert ranked
-    assert all(c.diameter == pytest.approx(planner.MIN_SCREW_DIAMETER) for c in ranked)
-    assert all(c.diameter == pytest.approx(4.0) for c in ranked)
-    # The minimum is the policy, not a containment step-down, so nothing claims it was.
-    assert not any("Diameter reduced" in w for c in ranked for w in c.warnings)
+    assert all(4.0 < c.diameter <= 6.5 and c.breach_mm == 0.0 for c in ranked)
 
 
 def test_a_normal_pedicle_is_unchanged_by_the_narrow_plumbing():
@@ -1426,13 +1426,97 @@ def test_convergence_filter_uses_existing_endplate_pool():
     assert not any(w.startswith(ENDPLATE_BAND_RELAXED_PREFIX) for w in ranked[0].warnings)
 
 
+def _scripted_lumbosacral_setup(label):
+    """A slab that contains the scripted rays under the real single grade."""
+    _, _, analysis = _setup()
+    analysis.vertebra.label = label
+    bone = np.zeros((64, 76, 76), dtype=np.uint8)
+    bone[12:55, 9:62, 20:72] = label
+    mask = sitk.GetImageFromArray(bone)
+    ct = sitk.GetImageFromArray(np.where(bone, 300, -50).astype(np.int16))
+    return ScrewGrader(mask, ct), analysis
+
+
+@pytest.mark.parametrize(("default_facet", "default_angle", "wide_facet", "winner"), [
+    (2, 25.0, 0, "wide"),
+    (0, 5.1, 0, "wide"),
+    (3, 25.0, 2, "wide"),
+    (0, 5.1, 2, "default"),
+    (0, 25.0, 0, "skip"),
+])
+def test_normal_width_searches_wide_grid_before_fallback(
+    monkeypatch, default_facet, default_angle, wide_facet, winner,
+):
+    from src.core import trajectory_optimizer
+
+    grader, analysis = _scripted_lumbosacral_setup(26)
+    default_grid = trajectory_optimizer.DEFAULT_ENTRY_GRID_MM
+    wide_grid = trajectory_optimizer.NARROW_ENTRY_GRID_MM
+    grids = []
+
+    def generate(*args, entry_grid_mm, **kwargs):
+        grids.append(entry_grid_mm)
+        default = entry_grid_mm == default_grid
+        angle = np.radians(default_angle if default else 25.0)
+        entries = np.array([[60.0 if default else 59.0, 58.0, 32.0]])
+        targets = entries + 30.0 * np.array([[-np.sin(angle), -np.cos(angle), 0.0]])
+        return entries, targets, np.array([30.0])
+
+    monkeypatch.setattr(trajectory_optimizer, "generate_candidates", generate)
+    monkeypatch.setattr(
+        trajectory_optimizer, "facet_violation_grades_batch",
+        lambda _, entries, *a: np.where(entries[:, 0] == 60.0, default_facet, wide_facet),
+    )
+    config = PlannerConfig(endplate_parallel=False, implant_diameters_mm=(4.0,),
+                           implant_lengths_mm=(30.0,))
+
+    best = optimize_screw(grader, analysis, "left", config)[0]
+
+    if winner == "skip":
+        assert grids == [default_grid]
+    else:
+        assert grids == [default_grid] * 3 + [wide_grid] * (1 if wide_facet <= 1 else 3)
+    assert best.entry[0] == (59.0 if winner == "wide" else 60.0)
+    assert best.facet_grade == (wide_facet if winner == "wide" else default_facet)
+    assert best.breach_mm == 0.0
+    assert best.convergence_deg == pytest.approx(5.1 if winner == "default" else 25.0)
+    assert any("Convergence window relaxed" in warning for warning in best.warnings) == (
+        winner == "default"
+    )
+
+
+@pytest.mark.parametrize("contained_diverging", [True, False])
+def test_divergence_reason_requires_an_otherwise_feasible_ray(monkeypatch, contained_diverging):
+    from src.core import trajectory_optimizer
+
+    grader, analysis = _scripted_lumbosacral_setup(26)
+    entries = np.array([[60.0 if contained_diverging else 70.0, 57.0, 32.0],
+                        [24.0, 57.0, 32.0]])
+    angles = np.radians([-3.0 if contained_diverging else -12.0, 25.0])
+    lengths = np.full(2, 30.0)
+    targets = entries + lengths[:, None] * np.column_stack(
+        [-np.sin(angles), -np.cos(angles), np.zeros(2)]
+    )
+    grades = [grader.grade(entry, target, 4.0, 26, side="left", entry_zone_mm=ENTRY_ZONE_MM)
+              for entry, target in zip(entries, targets, strict=True)]
+    assert (grades[0].grade == "A") == contained_diverging
+    assert grades[1].grade != "A"
+    monkeypatch.setattr(trajectory_optimizer, "generate_candidates", lambda *a, **kw: (
+        entries, targets, lengths,
+    ))
+    monkeypatch.setattr(trajectory_optimizer, "anterior_margin_clear", lambda *_: np.ones(2, bool))
+    config = PlannerConfig(endplate_parallel=False, implant_diameters_mm=(4.0,),
+                           implant_lengths_mm=(30.0,))
+    rejections = set()
+
+    assert optimize_screw(grader, analysis, "left", config, rejections=rejections) == []
+    assert ("no converging trajectory found" in rejections) == contained_diverging
+
+
 def test_optimizer_defers_convergence_relaxation_across_diameters(monkeypatch):
     from src.core import trajectory_optimizer
 
-    ct, mask, analysis = _setup()
-    analysis.vertebra.label = 27
-    mask = sitk.ChangeLabel(mask, changeMap={28: 27})
-    grader = ScrewGrader(mask, ct)
+    grader, analysis = _scripted_lumbosacral_setup(27)
     batch = BatchResult(np.zeros(1), np.ones(1), np.full(1, 300.0), np.full(1, 300.0))
     tried = []
 
@@ -1475,10 +1559,7 @@ def test_l5_body_target_uses_half_up_indices_on_anisotropic_grid():
 def test_s1_optimizer_sweeps_about_body_before_skipping_divergence(monkeypatch, sweep_angle):
     from src.core import trajectory_optimizer
 
-    ct, mask, analysis = _setup()
-    mask = sitk.ChangeLabel(mask, changeMap={28: 26})
-    analysis.vertebra.label = 26
-    grader = ScrewGrader(mask, ct)
+    grader, analysis = _scripted_lumbosacral_setup(26)
     batch = BatchResult(np.zeros(1), np.ones(1), np.full(1, 300.0), np.full(1, 300.0))
     stages = []
 
@@ -1533,15 +1614,14 @@ def test_negative_convergence_cannot_set_the_endplate_pool():
 def test_optimizer_compares_facet_fallbacks_across_diameters(monkeypatch, first_facet_grade):
     from src.core import trajectory_optimizer
 
-    ct, mask, analysis = _setup()
-    analysis.vertebra.label = 27
-    grader = ScrewGrader(sitk.ChangeLabel(mask, changeMap={28: 27}), ct)
+    grader, analysis = _scripted_lumbosacral_setup(27)
     batch = BatchResult(np.zeros(1), np.ones(1), np.full(1, 300.0), np.full(1, 300.0))
     tried = []
 
-    def generate(*args, corridor_radius_mm, body_centered, body_convergence_window, **kwargs):
+    def generate(*args, corridor_radius_mm, body_centered, body_convergence_window,
+                 entry_grid_mm, **kwargs):
         diameter = corridor_radius_mm * 2
-        tried.append((diameter, body_convergence_window))
+        tried.append((diameter, body_convergence_window, entry_grid_mm))
         if body_centered or diameter not in (5.5, 5.0):
             return np.empty((0, 3)), np.empty((0, 3)), np.empty(0)
         angle = np.radians(13.5 if diameter == 5.5 else 22.5)
@@ -1559,7 +1639,10 @@ def test_optimizer_compares_facet_fallbacks_across_diameters(monkeypatch, first_
     candidates = optimize_screw(grader, analysis, "left", PlannerConfig(endplate_parallel=False))
 
     assert tried == [
-        (d, window) for window in (None, (15.0, 35.0), (0.0, 35.0)) for d in (5.5, 5.0, 4.5)
+        (d, window, grid)
+        for grid in (trajectory_optimizer.DEFAULT_ENTRY_GRID_MM, trajectory_optimizer.NARROW_ENTRY_GRID_MM)
+        for window in (None, (15.0, 35.0), (0.0, 35.0))
+        for d in (5.5, 5.0, 4.5, 4.0)
     ]
     assert [(c.diameter, c.facet_grade) for c in candidates] == [(5.0, 2)]
     assert candidates[0].convergence_deg == pytest.approx(22.5)
@@ -1633,3 +1716,225 @@ def test_facet_fallback_selects_lower_grade_before_the_endplate_band(monkeypatch
     assert [c.facet_grade for c in ranked] == [2]
     assert ranked[0].convergence_deg == pytest.approx(21.80140949)
     assert endplate_band_relaxed_warning(5.0) in ranked[0].warnings
+
+
+@pytest.mark.parametrize("narrow", [False, True])
+@pytest.mark.parametrize("preferred_facets", [(0, 0), (2, 3)])
+def test_single_grade_rejection_preserves_next_tier(monkeypatch, narrow, preferred_facets):
+    from src.core import trajectory_optimizer
+
+    bone = np.zeros((40, 70, 70), dtype=np.uint8)
+    bone[5:35, 8:59, 8:62] = 26
+    # This one-voxel notch is hit at the single-screw sampling phase only.
+    bone[20, 31, 37] = 0
+    bone[16:21, 42:46, 44:48] = 0
+    mask = sitk.GetImageFromArray(bone)
+    grader = ScrewGrader(mask)
+    _, _, analysis = _setup()
+    analysis.vertebra.label = 26
+    analysis.upper_endplate_normal = np.array([0., 0., 1.])
+    entries = np.array([[45., 58., 20.], [46., 58., 24.], [52., 58., 18.]])
+    targets = entries + np.array([[-12., -30., 0.], [-12., -30., 7.], [-16., -40., 0.]])
+    lengths = np.linalg.norm(targets - entries, axis=1)
+    batch = grader.evaluate_batch(entries, targets, 4.0, 26, side="left", entry_zone_mm=ENTRY_ZONE_MM)
+    single = grader.grade(entries[0], targets[0], 4.0, 26, side="left", entry_zone_mm=ENTRY_ZONE_MM)
+    assert batch.breach_mm[0] == 0.0
+    assert single.grade == "B"
+    assert grader.grade(entries[1], targets[1], 4.0, 26, side="left", entry_zone_mm=ENTRY_ZONE_MM).grade == "A"
+
+    monkeypatch.setattr(trajectory_optimizer, "generate_candidates", lambda *a, **kw: (
+        entries, targets, lengths,
+    ))
+    monkeypatch.setattr(trajectory_optimizer, "facet_violation_grades_batch", lambda _, e, *a: (
+        np.where(e[:, 0] == 45., preferred_facets[0], np.where(e[:, 0] == 46., preferred_facets[1], 3))
+    ))
+    config = PlannerConfig(implant_diameters_mm=(4.0,), endplate_tolerance_deg=5.0)
+    candidates = optimize_screw(grader, analysis, "left", config, narrow=narrow)
+
+    assert candidates
+    assert candidates[0].entry == pytest.approx(entries[1])
+    if preferred_facets == (0, 0):
+        assert endplate_band_relaxed_warning(5.0) in candidates[0].warnings
+
+
+def test_normal_width_retries_wider_grid_when_posterior_seed_misses():
+    from tests.test_auto_screw_planner import _make_analysis
+
+    z, y, x = np.ogrid[:90, :130, :130]
+    x_mm, y_mm, z_mm = x * 0.5, y * 0.5, z * 0.5
+    axis_x = 40 + np.tan(np.radians(20)) * (y_mm - 50)
+    corridor = ((y_mm >= 6) & (y_mm <= 53)
+                & ((x_mm - axis_x)**2 + (z_mm - 20)**2 <= 3.1**2))
+    mask = sitk.GetImageFromArray(np.where(corridor, 27, 0).astype(np.uint8))
+    mask.SetSpacing((0.5, 0.5, 0.5))
+    analysis = _make_analysis(left_center=np.array([43.6, 50., 20.]),
+                              left_width=5.2, body_center=np.array([30., 25., 20.]))
+    grader = ScrewGrader(mask)
+    config = PlannerConfig(endplate_parallel=False, implant_diameters_mm=(4.0,),
+                           implant_lengths_mm=(35.0,))
+    planner = make_planner(grader, config)
+    assert planner._find_entry_point(analysis.left_pedicle_center, analysis.left_pedicle_axis, 27) is None
+    assert not planner._is_narrow_side(analysis, "left")
+
+    ranked = optimize_screw(grader, analysis, "left", config, planner=planner)
+
+    assert ranked
+    assert ranked[0].breach_mm == 0.0
+
+
+@pytest.mark.parametrize("mode", ["legacy", "optimizer"])
+def test_smaller_grade_a_beats_larger_lateral_breach(mode):
+    from src.core.auto_screw_planner import AutoScrewPlanner
+
+    ct, mask, analysis = _stepped_narrow_setup()
+    config = PlannerConfig(mode=mode, accepted_breach_grade="B",
+                           implant_diameters_mm=(5.5, 4.0))
+    screw, = AutoScrewPlanner(ct, mask, config=config).plan_all([analysis], sides="left")
+    assert screw.gertzbein_grade == "A"
+    assert screw.diameter_mm == 4.0
+
+
+@pytest.mark.parametrize("mode", ["legacy", "optimizer"])
+def test_narrow_body_wall_clearance_is_enforced(mode):
+    from src.core.auto_screw_planner import AutoScrewPlanner
+    from tests.test_auto_screw_planner import _make_analysis, _make_bone_cylinder
+
+    ct, mask = _make_bone_cylinder()
+    analysis = _make_analysis(left_width=4.5)
+    config = PlannerConfig(mode=mode, wall_clearance_mm=2.5)
+    screws = AutoScrewPlanner(ct, mask, config=config).plan_all([analysis], sides="left")
+
+    assert all(screw.metrics["min_wall_mm"] >= config.wall_clearance_mm for screw in screws)
+
+
+@pytest.mark.parametrize(("closer_angle", "closer_diameter", "other_diameter", "same_grid"), [
+    (2.6, 4.5, 4.5, True),
+    (2.6, 4.5, 4.5, False),
+    (2.5, 5.5, 6.0, False),
+])
+def test_optimizer_ranks_relaxed_l5_by_window_distance(
+    monkeypatch, closer_angle, closer_diameter, other_diameter, same_grid,
+):
+    from src.core import trajectory_optimizer
+
+    grader, analysis = _scripted_lumbosacral_setup(27)
+    analysis.left_pedicle_width = 8.5
+
+    def generate(*args, corridor_radius_mm, entry_grid_mm, **kwargs):
+        diameter = corridor_radius_mm * 2
+        default = entry_grid_mm == trajectory_optimizer.DEFAULT_ENTRY_GRID_MM
+        rays = []
+        if default and diameter == closer_diameter:
+            rays.append((closer_angle, 30.0))
+        if default == same_grid and diameter == other_diameter:
+            rays.append((0.0, 40.0))
+        angles = np.radians([angle for angle, _ in rays])
+        lengths = np.array([length for _, length in rays])
+        entries = np.tile([60.0, 58.0, 32.0], (len(rays), 1))
+        targets = entries + lengths[:, None] * np.column_stack(
+            [-np.sin(angles), -np.cos(angles), np.zeros(len(rays))]
+        )
+        return entries, targets, lengths
+
+    monkeypatch.setattr(trajectory_optimizer, "generate_candidates", generate)
+    monkeypatch.setattr(
+        trajectory_optimizer, "anterior_margin_clear",
+        lambda _grader, targets, *_: np.ones(len(targets), bool),
+    )
+    config = PlannerConfig(
+        endplate_parallel=False, implant_diameters_mm=tuple(sorted({closer_diameter, other_diameter})),
+        implant_lengths_mm=(30.0, 40.0),
+    )
+
+    best, = optimize_screw(grader, analysis, "left", config, top_k=1)
+
+    assert best.breach_mm == 0.0
+    assert best.convergence_deg == pytest.approx(closer_angle)
+    assert best.diameter == closer_diameter
+    assert any(w.startswith("Convergence window relaxed") for w in best.warnings)
+
+
+def test_optimizer_ranks_close_relaxed_directions_after_catalogue_length_selection(monkeypatch):
+    from src.core import trajectory_optimizer
+
+    grader, analysis = _scripted_lumbosacral_setup(27)
+    analysis.left_pedicle_width = 8.5
+    angles = np.radians([7.500, 7.500, 7.501, 7.501])
+    directions = np.column_stack([-np.sin(angles), -np.cos(angles), np.zeros(len(angles))])
+    entries = np.tile([60.0, 58.0, 32.0], (len(angles), 1))
+    lengths = np.array([30.0, 35.0, 30.0, 35.0])
+    targets = entries + directions * lengths[:, None]
+
+    def generate(*_args, **kwargs):
+        diagnostics = kwargs.get("diagnostics")
+        if diagnostics is not None:
+            diagnostics["ray_directions"] = directions
+        return entries, targets, lengths
+
+    monkeypatch.setattr(trajectory_optimizer, "generate_candidates", generate)
+    monkeypatch.setattr(trajectory_optimizer, "l5_length_target", lambda *a, **kw: lambda *_: 35.0)
+    config = PlannerConfig(
+        endplate_parallel=False, max_convergence_deg=7.501,
+        implant_diameters_mm=(4.5,), implant_lengths_mm=(30.0, 35.0),
+    )
+
+    ranked = optimize_screw(grader, analysis, "left", config, top_k=0)
+
+    assert [c.convergence_deg for c in ranked] == pytest.approx([7.501, 7.500])
+    assert [c.length for c in ranked] == [35.0, 35.0]
+    assert [c.breach_mm for c in ranked] == [0.0, 0.0]
+
+
+@pytest.mark.parametrize(("label", "name", "axis_angle", "max_angle"), [
+    (27, "L5", 8.0, 14.0),
+    (26, "S1", 8.0, 19.0),
+])
+def test_side_grade_cache_preserves_plans_and_reduces_grading_work(
+    monkeypatch, label, name, axis_angle, max_angle,
+):
+    from contextlib import nullcontext
+    from dataclasses import asdict
+    from unittest.mock import Mock
+
+    from src.core.auto_screw_planner import AutoScrewPlanner
+    from tests.test_auto_screw_planner import _make_analysis
+
+    bone = np.zeros((45, 80, 80), dtype=np.uint8)
+    bone[8:38, 10:66, 8:72] = label
+    mask = sitk.GetImageFromArray(bone)
+    ct = sitk.GetImageFromArray(np.where(bone, 450, -50).astype(np.int16))
+    angle = np.radians(axis_angle)
+    analysis = _make_analysis(
+        label=label, name=name, left_center=np.array([46., 53., 20.]),
+        left_axis=np.array([np.sin(angle), np.cos(angle), 0.]),
+        body_center=np.array([36., 36., 20.]),
+    )
+    config = PlannerConfig(
+        max_convergence_deg=max_angle, endplate_parallel=False,
+        implant_diameters_mm=(4.0,), implant_lengths_mm=(25.0, 30.0),
+    )
+    grader = ScrewGrader(mask, ct)
+    planner = AutoScrewPlanner(ct, mask, grader=grader, config=config)
+    batch = Mock(wraps=grader._evaluate_slice)
+    cylinder = Mock(wraps=grader.cylinder_points)
+    monkeypatch.setattr(grader, "_evaluate_slice", batch)
+    monkeypatch.setattr(grader, "cylinder_points", cylinder)
+
+    def run():
+        batch.reset_mock()
+        cylinder.reset_mock()
+        plans = planner.plan_all([analysis], sides="left")
+        assert len(plans) == 1
+        plan = asdict(plans[0])
+        for field in ("entry_lps", "target_lps"):
+            plan[field] = plan[field].tolist()
+        assert any(w.startswith("Convergence window relaxed") for w in plan["warnings"])
+        return plan, sum(len(call.args[0]) for call in batch.call_args_list), cylinder.call_count
+
+    cached, cached_rows, cached_singles = run()
+    monkeypatch.setattr(grader, "cache_grades", nullcontext)
+    uncached, uncached_rows, uncached_singles = run()
+
+    assert cached == uncached
+    assert 0 < cached_rows < uncached_rows
+    assert 0 < cached_singles < uncached_singles

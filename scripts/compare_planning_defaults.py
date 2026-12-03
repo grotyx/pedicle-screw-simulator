@@ -50,12 +50,9 @@ from src.core.auto_screw_planner import AutoScrewPlanner, PlannedScrew  # noqa: 
 from src.core.pedicle_analyzer import PedicleAnalysisResult, PedicleAnalyzer  # noqa: E402
 from src.core.planner_config import PlannerConfig  # noqa: E402
 
-#: Closest available stand-in for the 0.2.3 behaviour: grade-B breaches were
-#: accepted and a narrow side was placed whether or not its trajectory was
-#: contained.  It differs from 0.2.3 in one way that cannot be re-enabled:
-#: 0.2.3 also accepted a canal-side (medial) breach on legacy normal-width
-#: screws, whereas the planner now never accepts a medial breach, so a side
-#: 0.2.3 placed that way can show up here as skipped or moved.
+#: Stand-in for the 0.2.3 settings, evaluated by today's planner.
+#: Grade B and the narrow fallback are enabled. The current medial wall and
+#: accepted grade limits still apply to the narrow fallback.
 PREVIOUS_CONFIG = PlannerConfig(accepted_breach_grade="B", place_uncontained_narrow=True)
 
 #: The shipped defaults: grade A (no cortical breach), no medial breach ever,

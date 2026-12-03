@@ -1033,3 +1033,44 @@ class TestSurfaceHuDistribution:
         mask, ct = _rod_phantom(lambda x, y, z: np.full_like(x, 300))
         grader = ScrewGrader(mask, ct)
         assert grader.surface_hu_distribution((-90.0, -90.0, -90.0), (-90.0, -70.0, -90.0), 6.0, 28) is None
+
+
+def test_batch_cache_preserves_sampling_grid_and_row_order(monkeypatch):
+    from unittest.mock import Mock
+
+    z, y, x = np.ogrid[:24, :48, :24]
+    bone = (z >= 2) & (z < 22) & (y >= 2) & (y < 46) & (x >= 2) & (x < 22)
+    mask = sitk.GetImageFromArray(np.where(bone, 27, 0).astype(np.uint8))
+    ct = sitk.GetImageFromArray(np.where(bone, 200 + y**2, -50).astype(np.int16))
+    grader = ScrewGrader(mask, ct)
+    entries = np.array([[12., 40., 12.], [14., 40., 11.]])
+    targets = np.array([[12., 24.25, 12.], [14., 12.25, 11.]])
+
+    def evaluate(entries, targets, side="left"):
+        return grader.evaluate_batch(entries, targets, 4.0, 27, side=side, entry_zone_mm=3.0)
+
+    short = evaluate(entries[:1], targets[:1])
+    full = evaluate(entries, targets)
+    reversed_side = evaluate(entries, targets, side="right")
+    nearby_targets = targets.copy()
+    nearby_targets[0, 0] += 0.001
+    nearby = evaluate(entries, nearby_targets)
+    assert short.mean_hu[0] != full.mean_hu[0]
+    batch = Mock(wraps=grader._evaluate_slice)
+    monkeypatch.setattr(grader, "_evaluate_slice", batch)
+
+    with grader.cache_grades():
+        evaluate(entries[:1], targets[:1])
+        evaluate(entries, targets)
+        swapped = evaluate(entries[::-1], targets[::-1])
+        right = evaluate(entries, targets, side="right")
+        mixed = evaluate(entries, nearby_targets)
+    evaluate(entries, targets)
+
+    for field, expected in vars(full).items():
+        np.testing.assert_array_equal(getattr(swapped, field), expected[::-1])
+    for field, expected in vars(reversed_side).items():
+        np.testing.assert_array_equal(getattr(right, field), expected)
+    for field, expected in vars(nearby).items():
+        np.testing.assert_array_equal(getattr(mixed, field), expected)
+    assert [len(call.args[0]) for call in batch.call_args_list] == [1, 2, 2, 1, 2]

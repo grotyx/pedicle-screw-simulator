@@ -14,6 +14,7 @@ insertion direction is their negation.
 
 from __future__ import annotations
 
+import heapq
 import logging
 import math
 import weakref
@@ -27,7 +28,7 @@ from scipy import ndimage as ndi
 from .breach_classification import facet_violation_grades_batch
 from .planner_config import PlannerConfig
 from .screw_geometry import endplate_slope_deg
-from .screw_grading import ENTRY_ZONE_MM, BatchResult, ScrewGrader
+from .screw_grading import ENTRY_ZONE_MM, BatchResult, GradeResult, ScrewGrader
 from .vertebra import PedicleAnalysisResult, aiming_endplate_normal
 
 logger = logging.getLogger(__name__)
@@ -81,11 +82,12 @@ def endplate_band_relaxed_warning(tolerance_deg: float) -> str:
 FACET_FALLBACK_KEEP = True
 LUMBOSACRAL_LABELS = frozenset(range(26, 32))
 NO_CONVERGING_TRAJECTORY = "no converging trajectory found"
+_LEVEL_CONVERGENCE_WINDOWS = {26: (20.0, 40.0), 27: (15.0, 35.0)}
 
 
 def level_convergence_window(label: int, config: PlannerConfig) -> Optional[Tuple[float, float]]:
     """The L5 or S1 convergence window intersected with the configured bounds."""
-    limits = {26: (20.0, 40.0), 27: (15.0, 35.0)}.get(label)
+    limits = _LEVEL_CONVERGENCE_WINDOWS.get(label)
     if limits is None:
         return None
     minimum, maximum = limits
@@ -100,6 +102,18 @@ def nonnegative_convergence_window(config: PlannerConfig) -> Tuple[float, float]
 def convergence_in_window(angle, window: Tuple[float, float]):
     minimum, maximum = window
     return (minimum <= maximum) & (angle >= minimum - 1e-6) & (angle <= maximum + 1e-6)
+
+
+def convergence_window_distance_deg(
+    label: int, angle: float, window: Optional[Tuple[float, float]],
+) -> float:
+    """Distance used to rank relaxed candidates within their tier."""
+    if window is None or convergence_in_window(angle, window):
+        return 0.0
+    minimum, maximum = window
+    if minimum > maximum:
+        minimum, maximum = _LEVEL_CONVERGENCE_WINDOWS[label]
+    return max(minimum - angle, angle - maximum, 0.0)
 
 
 def facet_fallback_priority(
@@ -132,10 +146,6 @@ TIP_SEGMENT_MM = 4.0
 #: legacy fallback.  Naming the relief restores the calibrated 3.0 mm and keeps
 #: a future clearance change from moving the anterior margin with it.
 TIP_MARGIN_RELIEF_MM = 1.0
-
-#: How many catalogue steps below the recommended diameter the search may go
-#: before giving up.  Bounds the worst-case runtime of :func:`optimize_screw`.
-MAX_DIAMETER_STEPS = 2
 
 #: Tangential entry offsets (mm) the candidate sweep spreads over the entry
 #: surface.  A narrow side needs a wider one: the whole point of the policy is
@@ -262,9 +272,38 @@ class Candidate:
     craniocaudal_breach_mm: float = 0.0
     medial_wall_mm: float = 0.0
     facet_grade: int = 0
+    endplate_deviation_deg: float = 0.0
+    ray_direction: Optional[Tuple[float, ...]] = field(default=None, repr=False, compare=False)
 
 
 # --------------------------------------------------------------------- helpers
+def breach_priority(breach_mm: float) -> Tuple[str, float]:
+    return ScrewGrader.grade_from_breach(breach_mm), breach_mm
+
+
+def candidate_selection_key(
+    candidate: Candidate, label: int, window: Optional[Tuple[float, float]],
+) -> Tuple[str, float, float, float, float]:
+    return (
+        *breach_priority(candidate.breach_mm),
+        convergence_window_distance_deg(label, candidate.convergence_deg, window),
+        -candidate.diameter, -candidate.score,
+    )
+
+
+def _passes_single_grade(result: Optional[GradeResult], config: PlannerConfig, narrow: bool) -> bool:
+    if result is None or result.grade not in config.accepted_grades or result.medial_breach_mm > 0.0:
+        return False
+    if not narrow:
+        return result.breach_mm <= 0.0 and result.min_wall_mm >= config.wall_clearance_mm
+    wall = result.medial_wall_mm if result.lateral_breach_mm > 0.0 else result.min_wall_mm
+    return (
+        result.craniocaudal_breach_mm <= 0.0
+        and config.accepts_breach(result.lateral_breach_mm)
+        and wall >= config.wall_clearance_mm
+    )
+
+
 def _rotate(v: np.ndarray, axis: np.ndarray, deg: float) -> np.ndarray:
     """Rodrigues rotation of ``v`` about ``axis`` by ``deg`` degrees."""
     axis = np.asarray(axis, dtype=np.float64)
@@ -595,27 +634,40 @@ def keep_longest_per_trajectory(
     Choose the longest by default. When an L5 ray yields a body depth target,
     choose its nearest length and break ties toward the shorter size.
     """
-    best: Dict[Tuple, Candidate] = {}
-    targets: Dict[Tuple, Optional[float]] = {}
+    rays = _ordered_ray_lengths(candidates, target_length)
+    return sorted((ray[0] for ray in rays), key=lambda c: c.score, reverse=True)
+
+
+def _ordered_ray_lengths(
+    candidates: List[Candidate],
+    target_length: Optional[Callable[[np.ndarray, np.ndarray], Optional[float]]],
+    *,
+    preserve_directions: bool = False,
+) -> List[List[Candidate]]:
+    rays: Dict[Tuple, List[Candidate]] = {}
+    desired_lengths: Dict[Tuple, Optional[float]] = {}
     for candidate in candidates:
         entry = np.asarray(candidate.entry, dtype=np.float64)
-        direction = _unit(np.asarray(candidate.target) - entry)
-        key = (tuple(np.round(entry, 3)), tuple(np.round(direction, 4)), candidate.diameter)
-        kept = best.get(key)
-        if kept is None:
-            best[key] = candidate
-            targets[key] = target_length(entry, direction) if target_length is not None else None
-            continue
-        desired = targets[key]
-        if desired is None:
-            prefer = candidate.length > kept.length
+        if preserve_directions and candidate.ray_direction is not None:
+            # Use the direction before target arithmetic, which can round
+            # different lengths on the same ray differently.
+            direction = np.asarray(candidate.ray_direction)
+            key = (tuple(entry), candidate.ray_direction, candidate.diameter)
         else:
-            prefer = length_target_key(candidate.length, desired) < length_target_key(
-                kept.length, desired
-            )
-        if prefer:
-            best[key] = candidate
-    return sorted(best.values(), key=lambda c: c.score, reverse=True)
+            direction = _unit(np.asarray(candidate.target) - entry)
+            precision = 12 if preserve_directions else 4
+            key = (tuple(np.round(entry, 3)), tuple(np.round(direction, precision)), candidate.diameter)
+        if key not in rays:
+            rays[key] = []
+            desired_lengths[key] = target_length(entry, direction) if target_length is not None else None
+        rays[key].append(candidate)
+    for key, ray in rays.items():
+        desired = desired_lengths[key]
+        if desired is None:
+            ray.sort(key=lambda c: -c.length)
+        else:
+            ray.sort(key=lambda c: length_target_key(c.length, desired))
+    return list(rays.values())
 
 
 def length_target_key(length: float, desired: float) -> Tuple[float, float]:
@@ -860,6 +912,7 @@ def generate_candidates(
     if diagnostics is not None:
         diagnostics["cortical_climb_mm"] = climb[keep]
         diagnostics["occluded_entries"] = int((~reachable).sum())
+        diagnostics["ray_directions"] = entry_directions[keep]
     return entries[keep], targets[keep], lengths[keep]
 
 
@@ -881,7 +934,9 @@ def score_candidates(
     *,
     apply_convergence_window: bool = True,
     allow_facet_violation: bool = False,
+    defer_tiers: bool = False,
     rejections: Optional[set[str]] = None,
+    ray_directions: Optional[np.ndarray] = None,
 ) -> List[Candidate]:
     """Filter graded candidates to the feasible ones and rank them.
 
@@ -914,9 +969,12 @@ def score_candidates(
     comparison is within one screw's own candidate list), so the two objectives
     do not have to be on the same scale.
 
-    Facet grades 2 and 3 are infeasible, while grade 1 incurs a safety penalty.
+    Grade 1 incurs a safety penalty. By default, facet grades 2 and 3 are
+    filtered out unless a facet fallback was requested. The optimizer defers
+    facet and endplate tier selection until candidates pass the single grade.
     L5 and S1 prefer their level-specific convergence window when it has a
     feasible candidate, and otherwise keep the configured window with a note.
+    Relaxed candidates compare breach, window distance, diameter and score.
 
     With ``config.endplate_parallel`` on and a fitted endplate plane, a
     candidate is feasible only while its angle to the endplate plane -- the
@@ -967,6 +1025,8 @@ def score_candidates(
             (batch.medial_breach_mm <= 0.0)
             & (batch.craniocaudal_breach_mm <= 0.0)
             & config.accepts_breach(batch.lateral_breach_mm)
+            & (np.where(batch.lateral_breach_mm > 0.0, batch.medial_wall_mm, batch.min_wall_mm)
+               >= config.wall_clearance_mm)
             & (sampled_hu | without_ct)
             & movable
             & (convergence >= config.min_convergence_deg - 1e-6)
@@ -992,8 +1052,18 @@ def score_candidates(
 
     label = analysis.vertebra.label
     nondiverging = convergence >= 0.0 if label in LUMBOSACRAL_LABELS else np.ones(count, bool)
-    if rejections is not None and np.any(feasible & ~nondiverging):
-        rejections.add(NO_CONVERGING_TRAJECTORY)
+    if rejections is not None:
+        diverging = np.flatnonzero(feasible & ~nondiverging)
+        if len(diverging) and (grader is None or any(
+            _passes_single_grade(
+                grader.grade(entries[i], targets[i], diameter, label,
+                             side=side, entry_zone_mm=ENTRY_ZONE_MM),
+                config, narrow,
+            )
+            for i in diverging
+        )):
+            rejections.add(NO_CONVERGING_TRAJECTORY)
+    feasible &= nondiverging
 
     facet_grades = np.zeros(count, dtype=np.int8)
     if grader is not None and feasible.any():
@@ -1001,18 +1071,18 @@ def score_candidates(
             grader, entries[feasible], targets[feasible], diameter, label
         )
     facet_violation = facet_grades >= 2
-    if rejections is not None and np.any(feasible & nondiverging & facet_violation):
+    if rejections is not None and np.any(feasible & facet_violation):
         rejections.add("facet")
-    feasible &= facet_violation if allow_facet_violation else ~facet_violation
-    feasible &= nondiverging
-    if allow_facet_violation and feasible.any():
-        feasible &= facet_grades == facet_grades[feasible].min()
+    if not defer_tiers:
+        feasible &= facet_violation if allow_facet_violation else ~facet_violation
+        if allow_facet_violation and feasible.any():
+            feasible &= facet_grades == facet_grades[feasible].min()
 
     # Hard endplate band.  A band that admits nothing is dropped for this side
     # with a note rather than costing it a screw: an off-parallel screw the
     # surgeon can see is better than a missing one they have to explain.
     band_relaxed = False
-    if config.endplate_parallel and endplate_slope_deg(aiming_normal) is not None:
+    if not defer_tiers and config.endplate_parallel and endplate_slope_deg(aiming_normal) is not None:
         within_band = feasible & (np.abs(tilt) <= config.endplate_tolerance_deg + 1e-9)
         if within_band.any():
             feasible = within_band
@@ -1104,6 +1174,8 @@ def score_candidates(
                 name: float(values[i]) for name, values in component_arrays.items()
             } | ({"facet": -FACET_CONTACT_PENALTY} if facet_grades[i] == 1 else {}),
             facet_grade=int(facet_grades[i]),
+            endplate_deviation_deg=abs(float(tilt[i])) if tilt is not None else 0.0,
+            ray_direction=tuple(ray_directions[i]) if ray_directions is not None else None,
         )
         for i in np.flatnonzero(feasible)
     ]
@@ -1116,7 +1188,9 @@ def score_candidates(
             candidate.warnings.append(
                 convergence_window_relaxed_warning(label, candidate.convergence_deg, window)
             )
-    candidates.sort(key=lambda c: c.score, reverse=True)
+        candidates.sort(key=lambda c: candidate_selection_key(c, label, window))
+    else:
+        candidates.sort(key=lambda c: c.score, reverse=True)
     return candidates
 
 
@@ -1124,14 +1198,12 @@ def score_candidates(
 def _cover_convergence_bins(ranked: List[Candidate], top_k: int) -> List[Candidate]:
     """The best ``top_k`` candidates, but never all from one convergence bin.
 
-    ``ranked`` is score-descending, so the first candidate seen in a bin is that
-    bin's best.  Taking those representatives first guarantees the construct
+    The first candidate seen in a bin is that bin's best.  Taking those representatives first guarantees the construct
     stage is handed a trajectory at a genuinely different angle for every angle
     that is feasible at all -- otherwise a pedicle whose 40 best candidates sit
     within half a degree of each other can never join a harmonised construct,
     however cheap the alternative would be.  The remaining slots go to the next
-    best overall, and the result is re-sorted by score so callers keep reading
-    ``[0]`` as "this screw's own best".
+    best overall, and the result preserves the original rank.
     """
     if top_k <= 0 or len(ranked) <= top_k:
         return list(ranked)
@@ -1149,8 +1221,8 @@ def _cover_convergence_bins(ranked: List[Candidate], top_k: int) -> List[Candida
         if id(candidate) not in picked:
             selection.append(candidate)
             picked.add(id(candidate))
-    selection.sort(key=lambda c: c.score, reverse=True)
-    return selection
+    selected = {id(c) for c in selection}
+    return [c for c in ranked if id(c) in selected]
 
 
 def optimize_screw(
@@ -1164,50 +1236,30 @@ def optimize_screw(
     narrow: bool = False,
     rejections: Optional[set[str]] = None,
 ) -> List[Candidate]:
-    """Best ``top_k`` trajectories for one pedicle, highest score first.
+    """Best ``top_k`` trajectories for one pedicle in selection order.
 
     The diameter starts at the level/pedicle recommendation and steps down the
-    catalogue until some candidate is feasible, mirroring
-    :meth:`AutoScrewPlanner.plan_screw`, but at most
-    :data:`MAX_DIAMETER_STEPS` steps: past that the screw is too small to be a
-    sensible answer and the extra passes only cost runtime.  Returns ``[]`` when
-    no diameter in that window admits a reachable, contained screw.
+    catalogue to the minimum, mirroring :meth:`AutoScrewPlanner.plan_screw`.
+    Returns ``[]`` when no diameter admits a reachable, contained screw.
 
     ``planner`` reuses a caller's :class:`AutoScrewPlanner` instead of building
-    one per pedicle, which copies the whole CT and mask each time.  Only its
+    one per pedicle, which copies the whole CT and mask each time. Only its
     entry-point search and diameter rules are used, so a substitute is
     equivalent exactly when it holds this ``grader``'s mask and this ``config``;
     :func:`make_planner` builds that planner when none is given.
 
-    ``narrow`` plans the pedicle under the narrow policy: only
-    ``planner.MIN_SCREW_DIAMETER``, the wider :data:`NARROW_ENTRY_GRID_MM` so a
-    lateral shift is reachable, and the relaxed, medial-first feasibility of
-    :func:`score_candidates`.  The diameter is the minimum rather than the
-    level's recommendation because a side is also flagged narrow when its width
-    could not be trusted at all -- including an implausibly *wide* measurement,
-    whose recommendation would otherwise put a full-size screw through the
-    relaxed feasibility rule.  This matches :meth:`AutoScrewPlanner._plan_screw`,
-    which hard-codes the same minimum for a narrow side, so the two back-ends
-    agree.  A narrow candidate therefore carries no "diameter reduced ... for
-    cortical containment" warning: the minimum is the policy, not a step-down.
+    ``narrow`` starts the search at the level preset, uses the wider
+    :data:`NARROW_ENTRY_GRID_MM` and applies the medial-first feasibility
+    checks in :func:`score_candidates`.
     """
     center, _axis, width = _side_data(analysis, side)
     if center is None or not analysis.success:
         return []
 
     planner = planner if planner is not None else make_planner(grader, config)
-    recommended = planner._compute_diameter(width, analysis.vertebra.name)
+    catalogue = planner._candidate_diameters(width, analysis.vertebra.name, narrow)
+    recommended = catalogue[0]
     label = int(analysis.vertebra.label)
-
-    if narrow:
-        catalogue = [float(planner.MIN_SCREW_DIAMETER)]
-        entry_grid = NARROW_ENTRY_GRID_MM
-    else:
-        catalogue = sorted(
-            (d for d in config.implant_diameters_mm if d <= recommended + 1e-9),
-            reverse=True,
-        )[: MAX_DIAMETER_STEPS + 1]
-        entry_grid = DEFAULT_ENTRY_GRID_MM
     window = level_convergence_window(label, config)
     target_length = l5_length_target(
         grader, analysis.vertebral_body_center, analysis.left_pedicle_width,
@@ -1215,48 +1267,173 @@ def optimize_screw(
     ) if label == 27 else None
     relaxed = []
     facet_fallback: List[Candidate] = []
+    diverging_batches = []
     # Track viable alternatives at each diameter so the warning can name the
     # constraint that actually changed the selected size.
     safe_outside_diameters: set[float] = set()
     facet_alternatives: Dict[float, Tuple[int, bool]] = {}
 
+    aiming_normal = aiming_endplate_normal(analysis)
+    use_endplate_band = config.endplate_parallel and endplate_slope_deg(aiming_normal) is not None
+    length_cache = {}
+
+    def cached_length(entry: np.ndarray, direction: np.ndarray) -> Optional[float]:
+        key = (tuple(entry), tuple(direction))
+        if key not in length_cache:
+            length_cache[key] = target_length(entry, direction)
+        return length_cache[key]
+
+    def validate(candidate: Candidate) -> bool:
+        result = grader.grade(
+            candidate.entry, candidate.target, candidate.diameter, label,
+            side=side, entry_zone_mm=ENTRY_ZONE_MM,
+        )
+        if not _passes_single_grade(result, config, narrow):
+            return False
+        candidate.breach_mm = result.breach_mm
+        candidate.min_wall_mm = result.min_wall_mm
+        candidate.medial_breach_mm = result.medial_breach_mm
+        candidate.lateral_breach_mm = result.lateral_breach_mm
+        candidate.craniocaudal_breach_mm = result.craniocaudal_breach_mm
+        candidate.medial_wall_mm = result.medial_wall_mm
+        return True
+
+    def selection_key(candidate: Candidate) -> Tuple:
+        return candidate_selection_key(candidate, label, window)
+
+    def select(pool: List[Candidate], outside_window: bool = False) -> List[Candidate]:
+        rays = _ordered_ray_lengths(
+            pool, cached_length if target_length is not None else None,
+            preserve_directions=outside_window,
+        )
+        if narrow and config.accepted_breach_grade != "A":
+            # The batch grade cannot order real breaches. Keep the safest
+            # length per ray, breaking ties by the catalogue length preference.
+            ranked = []
+            for ray in rays:
+                best = None
+                for candidate in ray:
+                    if validate(candidate) and (best is None or candidate.breach_mm < best.breach_mm):
+                        best = candidate
+                        if best.breach_mm == 0.0:
+                            break
+                if best is not None:
+                    ranked.append(best)
+            ranked.sort(key=selection_key)
+            return _cover_convergence_bins(ranked, top_k)
+
+        # Test each ray's preferred length once. Reinsert only that ray's
+        # next length on rejection, keeping other rays and length targets intact.
+        def ray_key(candidate: Candidate) -> Tuple[float, float]:
+            distance = (convergence_window_distance_deg(label, candidate.convergence_deg, window)
+                        if outside_window else 0.0)
+            return distance, -candidate.score
+
+        pending = [(ray_key(ray[0]), i, 0) for i, ray in enumerate(rays)]
+        heapq.heapify(pending)
+        bins = {math.floor(c.convergence_deg / CONVERGENCE_BIN_DEG) for c in pool}
+        seen_bins = set()
+        ranked = []
+        while pending:
+            _, ray_index, length_index = heapq.heappop(pending)
+            ray = rays[ray_index]
+            candidate = ray[length_index]
+            bin_index = math.floor(candidate.convergence_deg / CONVERGENCE_BIN_DEG)
+            if top_k > 0 and len(ranked) >= top_k and bin_index in seen_bins:
+                continue
+            if validate(candidate):
+                ranked.append(candidate)
+                seen_bins.add(bin_index)
+                if top_k > 0 and (len(seen_bins) >= top_k or (
+                    len(ranked) >= top_k and seen_bins == bins
+                )):
+                    break
+            elif length_index + 1 < len(ray):
+                next_index = length_index + 1
+                heapq.heappush(pending, (ray_key(ray[next_index]), ray_index, next_index))
+        ranked.sort(key=ray_key)
+        return _cover_convergence_bins(ranked, top_k)
+
+    def select_tier(pool: List[Candidate]) -> List[Candidate]:
+        in_band, outside_band = [], []
+        for candidate in pool:
+            in_tolerance = candidate.endplate_deviation_deg <= config.endplate_tolerance_deg + 1e-9
+            destination = in_band if not use_endplate_band or in_tolerance else outside_band
+            destination.append(candidate)
+        for band, band_relaxed in ((in_band, False), (outside_band, True)):
+            within = [c for c in band if not priority(c)[1]]
+            outside = [c for c in band if priority(c)[1]]
+            ranked = select(within) or select(outside, outside_window=True)
+            if ranked:
+                if band_relaxed:
+                    for candidate in ranked:
+                        candidate.warnings.append(endplate_band_relaxed_warning(config.endplate_tolerance_deg))
+                return ranked
+        return []
+
+    def score_batch(diameter, entries, targets, lengths, directions, batch_rejections, ray_directions=None):
+        tip_batch = grader.evaluate_batch(
+            targets - directions * TIP_SEGMENT_MM, targets, diameter, label
+        )
+        batch = grader.evaluate_batch(
+            entries, targets, diameter, label, side=side, entry_zone_mm=ENTRY_ZONE_MM,
+        )
+        return score_candidates(
+            batch, entries, targets, lengths, diameter, analysis, side, config, weights,
+            tip_batch=tip_batch, grader=grader, narrow=narrow, anterior_clear=np.ones(len(entries), bool),
+            apply_convergence_window=False, defer_tiers=True, rejections=batch_rejections,
+            ray_directions=ray_directions,
+        )
+
     def score_diameter(
         diameter: float, body_centered: bool, body_window: Optional[Tuple[float, float]],
+        entry_grid: Sequence[float],
     ) -> Tuple[List[Candidate], List[Candidate]]:
+        diagnostics = {}
         entries, targets, lengths = generate_candidates(
             grader, analysis, side, config,
             entry_grid_mm=entry_grid, corridor_radius_mm=diameter / 2.0,
             planner=planner, body_centered=body_centered, body_convergence_window=body_window,
+            diagnostics=diagnostics,
         )
         if not len(entries):
             return [], []
 
-        batch = grader.evaluate_batch(
-            entries, targets, diameter, label, side=side, entry_zone_mm=ENTRY_ZONE_MM,
-        )
-        directions = targets - entries
-        norms = np.linalg.norm(directions, axis=1)
-        norms[norms <= 1e-12] = 1.0
-        directions /= norms[:, None]
-        tip_batch = grader.evaluate_batch(
-            targets - directions * TIP_SEGMENT_MM, targets, diameter, label
-        )
+        deltas = targets - entries
+        convergence, _ = _trajectory_angles(deltas, side)
+        nondiverging = convergence >= 0.0 if label in LUMBOSACRAL_LABELS else np.ones(len(entries), bool)
+        directions = deltas / lengths[:, None]
         anterior_clear = anterior_margin_clear(
             grader, targets, directions, label, config.anterior_margin_mm
         )
-        batch_rejections: set[str] = set()
-        args = (batch, entries, targets, lengths, diameter, analysis, side, config, weights)
-        kwargs = dict(tip_batch=tip_batch, grader=grader, narrow=narrow,
-                      anterior_clear=anterior_clear, apply_convergence_window=False)
-        ranked = score_candidates(*args, **kwargs, rejections=batch_rejections)
-        fallback = []
-        if not ranked and "facet" in batch_rejections and not relaxed:
-            fallback = score_candidates(
-                *args, **kwargs, allow_facet_violation=True, rejections=batch_rejections
-            )
+        within_angles = (
+            anterior_clear
+            & (convergence >= config.min_convergence_deg - 1e-6)
+            & (convergence <= config.max_convergence_deg + 1e-6)
+        )
+        keep = nondiverging & within_angles
         if rejections is not None:
-            rejections.update(batch_rejections)
-        return ranked, fallback
+            diverging = within_angles & ~nondiverging
+            if diverging.any():
+                diverging_batches.append((
+                    diameter, entries[diverging], targets[diverging], lengths[diverging],
+                    directions[diverging],
+                ))
+        if not keep.any():
+            return [], []
+        ray_directions = diagnostics.get("ray_directions")
+        pool = score_batch(
+            diameter, entries[keep], targets[keep], lengths[keep], directions[keep], rejections,
+            ray_directions=ray_directions[keep] if ray_directions is not None else None,
+        )
+        ranked = select_tier([c for c in pool if c.facet_grade < 2])
+        if ranked or relaxed or not FACET_FALLBACK_KEEP:
+            return ranked, []
+        for facet in sorted({c.facet_grade for c in pool if c.facet_grade >= 2}):
+            fallback = select_tier([c for c in pool if c.facet_grade == facet])
+            if fallback:
+                return [], fallback
+        return [], []
 
     def finish(pool: List[Candidate], relax: bool = False) -> List[Candidate]:
         if not pool:
@@ -1266,7 +1443,7 @@ def optimize_screw(
                 candidate.warnings.append(
                     convergence_window_relaxed_warning(label, candidate.convergence_deg, window)
                 )
-            if not narrow and candidate.diameter < recommended:
+            if candidate.diameter < recommended:
                 larger_facets = [
                     priority for d, priority in facet_alternatives.items() if d > candidate.diameter
                 ]
@@ -1285,19 +1462,19 @@ def optimize_screw(
                     elif not outside and prior_outside:
                         cause = "to meet the convergence window"
                     else:
-                        cause = "for a higher trajectory score"
+                        cause = "after comparing facet fallback trajectories"
                 else:
-                    cause = "for cortical containment"
+                    cause = "after trajectory checks"
                 candidate.warnings.append(
                     f"Diameter reduced from {recommended:.1f} to {candidate.diameter:.1f} mm {cause}"
                 )
-        return _cover_convergence_bins(keep_longest_per_trajectory(pool, target_length), top_k)
+        return pool
 
     def priority(candidate: Candidate) -> Tuple[int, bool]:
         return facet_fallback_priority(candidate.facet_grade, candidate.convergence_deg, window)
 
-    # Exhaust both body-centred ranges before committing to a relaxed
-    # candidate or a facet fallback.
+    # Exhaust both body-centred ranges and both entry grids before committing
+    # to a relaxed candidate or a facet fallback.
     sweeps: List[Tuple[bool, Optional[Tuple[float, float]]]] = [(False, None)]
     if label in LUMBOSACRAL_LABELS:
         relaxed_window = nonnegative_convergence_window(config)
@@ -1306,33 +1483,41 @@ def optimize_screw(
         if relaxed_window != window:
             sweeps.append((True, relaxed_window))
 
-    for body_centered, body_window in sweeps:
-        for diameter in catalogue:
-            ranked, fallback = score_diameter(diameter, body_centered, body_window)
-            if fallback:
-                best = min(map(priority, fallback))
-                facet_alternatives[diameter] = min(best, facet_alternatives.get(diameter, best))
-                if FACET_FALLBACK_KEEP:
-                    if not facet_fallback or best < priority(facet_fallback[0]):
-                        facet_fallback = []
-                    if not facet_fallback or best == priority(facet_fallback[0]):
-                        facet_fallback.extend(c for c in fallback if priority(c) == best)
-            if not ranked:
-                continue
-            if window is None:
-                return finish(ranked)
-            within = [c for c in ranked if convergence_in_window(c.convergence_deg, window)]
-            if within:
-                return finish(within)
-            safe_outside_diameters.add(diameter)
-            if not relaxed:
-                relaxed = ranked
-
+    preferred = []
+    grids = (NARROW_ENTRY_GRID_MM,) if narrow else (DEFAULT_ENTRY_GRID_MM, NARROW_ENTRY_GRID_MM)
+    for entry_grid in grids:
+        for body_centered, body_window in sweeps:
+            for diameter in catalogue:
+                ranked, fallback = score_diameter(diameter, body_centered, body_window, entry_grid)
+                if fallback:
+                    best = priority(fallback[0])
+                    facet_alternatives[diameter] = min(best, facet_alternatives.get(diameter, best))
+                    key = (*best, *selection_key(fallback[0]))
+                    if not facet_fallback or key < (*priority(facet_fallback[0]), *selection_key(facet_fallback[0])):
+                        facet_fallback = fallback
+                if not ranked:
+                    continue
+                if not priority(ranked[0])[1]:
+                    if not preferred or selection_key(ranked[0]) < selection_key(preferred[0]):
+                        preferred = ranked
+                    if preferred[0].breach_mm == 0.0:
+                        return finish(preferred)
+                else:
+                    safe_outside_diameters.add(diameter)
+                    if not relaxed or selection_key(ranked[0]) < selection_key(relaxed[0]):
+                        relaxed = ranked
+        if preferred:
+            return finish(preferred)
     if relaxed:
         return finish(relaxed, relax=True)
     if facet_fallback:
-        facet_fallback.sort(key=lambda c: c.score, reverse=True)
         return finish(facet_fallback, relax=priority(facet_fallback[0])[1])
+    # Grade prefiltered diverging rays only to explain a failed search.
+    if rejections is not None:
+        for batch in diverging_batches:
+            if NO_CONVERGING_TRAJECTORY in rejections:
+                break
+            score_batch(*batch, rejections)
     return []
 
 
@@ -1469,6 +1654,7 @@ def optimize_construct(
     per_screw_candidates: Dict[Tuple[str, str], List[Candidate]],
     weights: OptimizerWeights = DEFAULT_WEIGHTS,
     levels: Optional[Mapping[Tuple[str, str], int]] = None,
+    config: Optional[PlannerConfig] = None,
 ) -> Dict[Tuple[str, str], Candidate]:
     """Re-rank per-screw candidates so each side agrees with itself.
 
@@ -1490,19 +1676,27 @@ def optimize_construct(
     construct whose heads line up but whose angles fight each other is not
     harmonised.  Only candidates whose own score stays within
     :data:`CONSTRUCT_SCORE_TOLERANCE` of that screw's best are eligible, so
-    neither alignment term can ever buy a materially worse screw.  Levels are
-    only ever compared against the same side's screws; the other side's terms
-    are constant for that screw and cannot change the choice.
+    neither alignment term can ever buy a materially worse screw. With a
+    planning config, alignment also preserves the best window distance.
+    Levels are only ever compared against the same side's screws; the other
+    side's terms are constant for that screw and cannot change the choice.
     """
     chosen: Dict[Tuple[str, str], Candidate] = {}
     eligible: Dict[Tuple[str, str], List[Candidate]] = {}
     for key, candidates in per_screw_candidates.items():
         if not candidates:
             continue
-        best = max(candidates, key=lambda c: c.score)
+        label = levels.get(key, 0) if levels is not None else 0
+        window = level_convergence_window(label, config) if config is not None else None
+        ranked = [(candidate_selection_key(c, label, window), c) for c in candidates]
+        best_key, best = min(ranked, key=lambda item: item[0])
+        safety = best_key[:-1]
         floor = best.score - CONSTRUCT_SCORE_TOLERANCE * abs(best.score)
         chosen[key] = best
-        eligible[key] = [c for c in candidates if c.score >= floor - 1e-12]
+        eligible[key] = [
+            c for rank, c in ranked
+            if rank[:-1] == safety and c.score >= floor - 1e-12
+        ]
 
     def alignment_cost(side: str, key: Tuple[str, str], candidate: Candidate) -> float:
         heads: List[np.ndarray] = []

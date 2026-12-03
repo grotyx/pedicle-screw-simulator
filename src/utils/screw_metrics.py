@@ -21,7 +21,7 @@ NARROW_PEDICLE_KEY = "narrow_pedicle"
 PEDICLE_WIDTH_KEY = "pedicle_width_mm"
 
 #: Set when the analyser's plausibility gate rejected the width (in either
-#: direction).  The narrow *policy* still applies -- smallest screw, medial
+#: direction).  The narrow *policy* still applies -- wider entry search, medial
 #: wall guarded, marked for review -- but the number itself is not a finding
 #: about the patient, so nothing may present it as one.
 WIDTH_UNCERTAIN_KEY = "width_uncertain"

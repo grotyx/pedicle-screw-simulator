@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
-from typing import Dict, List, Optional, Sequence, Tuple
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, field
+from typing import Dict, Iterator, List, Optional, Sequence, Tuple
 
 import numpy as np
 import SimpleITK as sitk
@@ -199,6 +201,12 @@ class _DistanceMaps:
         self.shape = np.asarray(outside.shape)
 
 
+@dataclass
+class _GradeCache:
+    single: Dict[Tuple, Optional[GradeResult]] = field(default_factory=dict)
+    batch: Dict[Tuple, Dict[bytes, bytes]] = field(default_factory=dict)
+
+
 class ScrewGrader:
     """Grade a screw trajectory against a segmentation mask via distance maps.
 
@@ -242,6 +250,18 @@ class ScrewGrader:
         self._size = np.asarray(mask_image.GetSize(), dtype=np.int64)            # x, y, z
         self._maps: Dict[int, Optional[_DistanceMaps]] = {}
         self._present: Dict[int, bool] = {}
+        self._grade_cache: ContextVar[Optional[_GradeCache]] = ContextVar(
+            "grade_cache", default=None,
+        )
+
+    @contextmanager
+    def cache_grades(self) -> Iterator[None]:
+        """Reuse exact grades for the duration of one side's search."""
+        token = self._grade_cache.set(_GradeCache())
+        try:
+            yield
+        finally:
+            self._grade_cache.reset(token)
 
     @property
     def crop_margin_mm(self) -> float:
@@ -425,6 +445,22 @@ class ScrewGrader:
         screw from its head; leave it at 0 for a segment that starts inside the
         bone, such as the planner's tip test.
         """
+        cache = self._grade_cache.get()
+        if cache is None:
+            return self._grade(entry, target, diameter_mm, label, side, entry_zone_mm)
+        key = (
+            np.asarray(entry, dtype=np.float64).tobytes(),
+            np.asarray(target, dtype=np.float64).tobytes(),
+            diameter_mm, label, side, entry_zone_mm,
+        )
+        if key not in cache.single:
+            cache.single[key] = self._grade(entry, target, diameter_mm, label, side, entry_zone_mm)
+        return cache.single[key]
+
+    def _grade(
+        self, entry: Point3, target: Point3, diameter_mm: float,
+        label: Optional[int], side: Optional[str], entry_zone_mm: float,
+    ) -> Optional[GradeResult]:
         self._validate_side(side)
         if label is None:
             label = self.detect_label(entry, target)
@@ -616,6 +652,57 @@ class ScrewGrader:
         deltas = ends - starts
         lengths = np.linalg.norm(deltas, axis=1)
         n_samples = int(math.ceil(float(lengths.max()) / self._step)) + 1
+        cache = self._grade_cache.get()
+        if cache is None:
+            measurements = self._batch_measurements(
+                starts, deltas, lengths, diameter_mm, label, side, n_samples,
+            )
+        else:
+            # Sampling a subset must keep the original batch's grid, which
+            # depends on the longest candidate after the cortical entry shift.
+            rows = cache.batch.setdefault((diameter_mm, label, side, n_samples), {})
+            measurements = self._cached_batch_measurements(
+                rows, starts, deltas, lengths, diameter_mm, label, side, n_samples,
+            )
+        result = BatchResult(*measurements)
+
+        unrankable = lengths < MIN_BATCH_CANDIDATE_LENGTH_MM
+        if unrankable.any():
+            for name in (
+                "breach_mm", "medial_breach_mm", "lateral_breach_mm",
+                "craniocaudal_breach_mm",
+            ):
+                getattr(result, name)[unrankable] = self._crop_margin
+            for name in ("min_wall_mm", "medial_wall_mm"):
+                getattr(result, name)[unrankable] = 0.0
+            result.mean_hu[unrankable] = np.nan
+            result.min_hu[unrankable] = np.nan
+        return result
+
+    def _cached_batch_measurements(
+        self, rows: Dict[bytes, bytes], starts: np.ndarray, deltas: np.ndarray,
+        lengths: np.ndarray, diameter_mm: float, label: int, side: Optional[str],
+        n_samples: int,
+    ) -> Tuple[np.ndarray, ...]:
+        keys = [row.tobytes() for row in np.column_stack((starts, deltas))]
+        missing = [i for i, key in enumerate(keys) if key not in rows]
+        if missing:
+            measurements = self._batch_measurements(
+                starts[missing], deltas[missing], lengths[missing],
+                diameter_mm, label, side, n_samples,
+            )
+            for index, row in zip(missing, np.column_stack(measurements), strict=True):
+                rows[keys[index]] = row.tobytes()
+            if len(missing) == len(keys):
+                return measurements
+        packed = b"".join(rows[key] for key in keys)
+        return tuple(np.frombuffer(packed, dtype=np.float64).reshape(len(keys), -1).T.copy())
+
+    def _batch_measurements(
+        self, starts: np.ndarray, deltas: np.ndarray, lengths: np.ndarray,
+        diameter_mm: float, label: int, side: Optional[str], n_samples: int,
+    ) -> Tuple[np.ndarray, ...]:
+        count = len(starts)
         per_step = 1 + max(0, self._radial)
 
         # Unit trajectories, with degenerate (zero-length) candidates left at
@@ -637,20 +724,7 @@ class ScrewGrader:
             )
             for lo in range(0, count, chunk)
         ]
-        result = BatchResult(*(np.concatenate(values) for values in zip(*parts, strict=True)))
-
-        unrankable = lengths < MIN_BATCH_CANDIDATE_LENGTH_MM
-        if unrankable.any():
-            for name in (
-                "breach_mm", "medial_breach_mm", "lateral_breach_mm",
-                "craniocaudal_breach_mm",
-            ):
-                getattr(result, name)[unrankable] = self._crop_margin
-            for name in ("min_wall_mm", "medial_wall_mm"):
-                getattr(result, name)[unrankable] = 0.0
-            result.mean_hu[unrankable] = np.nan
-            result.min_hu[unrankable] = np.nan
-        return result
+        return tuple(np.concatenate(values) for values in zip(*parts, strict=True))
 
     def graded_starts(
         self,
@@ -844,7 +918,8 @@ class ScrewGrader:
             points[:, :, 1:, :] = centres[:, :, None, :] + offsets[:, None, :, :]
         flat = points.reshape(-1, 3)
 
-        d_out, d_in = self.distances_at_points(flat, label)
+        indices, inside = self._indices(flat)
+        d_out, d_in = self._lookup(self._maps_for(int(label)), indices, inside)
         d_out = d_out.reshape(count, n_samples, per_step)
         d_in = d_in.reshape(count, n_samples, per_step)
         # Collapse the centreline axis first.  Every figure below -- undirected
@@ -857,17 +932,20 @@ class ScrewGrader:
         min_wall = wall_per_offset.min(axis=1)
         min_wall = np.where(np.isfinite(min_wall) & (breach <= 0.0), min_wall, 0.0)
 
-        hu = self._hu_in_label(*self._indices(flat), label).reshape(count, -1)
-        sampled = np.isfinite(hu)
-        counts = sampled.sum(axis=1)
-        no_bone = np.nan if self._ct_array is None else NO_BONE_HU
-        mean_hu = np.full(count, no_bone, dtype=np.float64)
-        np.divide(
-            np.where(sampled, hu, 0.0).sum(axis=1), counts, out=mean_hu, where=counts > 0
-        )
-        min_hu = np.where(
-            counts > 0, np.where(sampled, hu, np.inf).min(axis=1), no_bone
-        )
+        if self._ct_array is None:
+            mean_hu = np.full(count, np.nan)
+            min_hu = mean_hu.copy()
+        else:
+            hu = self._hu_in_label(indices, inside, label).reshape(count, -1)
+            sampled = np.isfinite(hu)
+            counts = sampled.sum(axis=1)
+            mean_hu = np.full(count, NO_BONE_HU, dtype=np.float64)
+            np.divide(
+                np.where(sampled, hu, 0.0).sum(axis=1), counts, out=mean_hu, where=counts > 0
+            )
+            min_hu = np.where(
+                counts > 0, np.where(sampled, hu, np.inf).min(axis=1), NO_BONE_HU
+            )
         directional = self._directional_reductions(
             breach_per_offset, wall_per_offset, breach, min_wall, membership, degenerate
         )
@@ -1023,13 +1101,13 @@ class ScrewGrader:
         return grad_zyx[::-1] / norm if norm > 0.0 else None
 
     def _lookup(
-        self, maps: _DistanceMaps, idx_zyx: np.ndarray, inside: np.ndarray
+        self, maps: Optional[_DistanceMaps], idx_zyx: np.ndarray, inside: np.ndarray
     ) -> Tuple[np.ndarray, np.ndarray]:
         """Outside/inside distances per sample; samples off the cropped maps
         score ``crop_margin_mm`` outside and 0 mm inside."""
         d_out = np.full(idx_zyx.shape[0], self._crop_margin, dtype=np.float64)
         d_in = np.zeros(idx_zyx.shape[0], dtype=np.float64)
-        if idx_zyx.shape[0] == 0:
+        if maps is None or idx_zyx.shape[0] == 0:
             return d_out, d_in
         local = idx_zyx - maps.crop_min
         on_map = inside & np.all((local >= 0) & (local < maps.shape), axis=1)

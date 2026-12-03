@@ -1238,8 +1238,8 @@ class MainWindow(QMainWindow):
         self.plan_narrow_pedicle_spin.setSuffix(" mm")
         self.plan_narrow_pedicle_spin.setValue(planner_defaults.narrow_pedicle_mm)
         self.plan_narrow_pedicle_spin.setToolTip(
-            "Pedicle width below which the smallest screw is planned and the "
-            "level is marked narrow"
+            "Pedicle width below which the planner widens the entry search "
+            "and marks the level narrow"
         )
         params_layout.addWidget(QLabel("Narrow pedicle"), 7, 0)
         params_layout.addWidget(self.plan_narrow_pedicle_spin, 7, 1, 1, 2)
@@ -1257,9 +1257,9 @@ class MainWindow(QMainWindow):
             "Worst Gertzbein grade automatic planning may accept.\n"
             "A only: no cortical breach at all (default).\n"
             "Up to B: a breach under 2 mm.  Up to C: a breach under 4 mm.\n"
-            "A narrow pedicle may only breach laterally (in-out-in); a medial "
-            "(canal-side) or craniocaudal breach is never accepted for it, and "
-            "a medial breach is never accepted on any pedicle."
+            "Narrow-pedicle search permits lateral (in-out-in) breaches. The "
+            "legacy placement option can also allow a craniocaudal breach. "
+            "Every screw must stay within the selected grade and preserve the medial wall."
         )
         params_layout.addWidget(QLabel("Accepted breach"), 8, 0)
         params_layout.addWidget(self.plan_accepted_breach_combo, 8, 1, 1, 2)
@@ -1271,10 +1271,9 @@ class MainWindow(QMainWindow):
             planner_defaults.place_uncontained_narrow
         )
         self.plan_uncontained_narrow_check.setToolTip(
-            "Off: a narrow pedicle whose best trajectory still breaches (beyond "
-            "the accepted breach, or any medial or craniocaudal breach) is left "
-            "unplanned and reported.\n"
-            "On: the smallest screw is placed anyway, with a warning."
+            "On: after the narrow-rule search is exhausted, the smallest catalogue "
+            "screw can be placed with a warning for a craniocaudal breach within "
+            "the selected grade. Medial wall clearance still applies."
         )
         params_layout.addWidget(self.plan_uncontained_narrow_check, 9, 0, 1, 3)
 
@@ -1716,7 +1715,7 @@ class MainWindow(QMainWindow):
         details_layout.addWidget(self.selected_screw_metrics)
 
         self.screw_narrow_legend = QLabel(
-            "Red screw = narrow pedicle: smallest implant, medial wall protected."
+            "Red screw = narrow pedicle or uncertain width. Verify diameter on CT."
         )
         self.screw_narrow_legend.setWordWrap(True)
         self.screw_narrow_legend.setObjectName("screwNarrowLegend")
