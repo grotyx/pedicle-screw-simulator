@@ -321,7 +321,20 @@ class PedicleAnalyzer:
     # Half-width of the midline band that separates body/lamina slices
     # from pedicle-zone slices.
     MIDLINE_BAND_MM: float = 3.0
-    # Smallest coronal cross-section accepted as a pedicle.  Raised from the
+    # Test midline occupancy near the body centre height, where the canal opens.
+    MIDLINE_Z_HALF_HEIGHT_MM: float = 5.0
+    # Only the first part of the corridor behind the body wall can supply the
+    # isthmus. Farther back, the lamina can narrow again.
+    PEDICLE_SEGMENT_DEPTH_MM: float = 15.0
+    # L5 can retain a thin midline remnant below the canal. Use the loss of
+    # substantial occupancy to locate the wall, then measure the first neck.
+    L5_MIDLINE_OCCUPANCY_FRACTION: float = 1.0 / 3.0
+    L5_ISTHMUS_DEPTH_MM: float = 5.0
+    MIN_CORONAL_HEIGHT_MM: float = 6.0
+    # Detached pieces beyond this distance from the main component's bounding
+    # box do not contribute to body and pedicle measurements.
+    MAX_COMPONENT_GAP_MM: float = 10.0
+    # Smallest cross-section accepted as a pedicle.  Raised from the
     # original 10 mm2 because a nearest-neighbour-upsampled mask routinely
     # leaves a 12-15 mm2 fragment beside the real pedicle (spec W3: a 12.5 mm2
     # sliver at 8.8 mm lateral displacing a 99 mm2 pedicle at L2 right).
@@ -572,13 +585,14 @@ class PedicleAnalyzer:
 
         binary = (self._mask_array == vertebra.label).astype(np.uint8)
 
-        # Determine the axial (z) range.
-        z_indices = np.where(binary.any(axis=(1, 2)))[0]
-        if z_indices.size == 0:
+        indices_zyx = np.argwhere(binary)
+        if indices_zyx.size == 0:
             result.warnings.append("No voxels found for vertebra mask")
             return result
+        indices_zyx = self._drop_remote_components(binary, indices_zyx)
 
-        z_min, z_max = int(z_indices.min()), int(z_indices.max())
+        # Determine the axial (z) range after excluding remote fragments.
+        z_min, z_max = int(indices_zyx[:, 0].min()), int(indices_zyx[:, 0].max())
 
         if z_max - z_min < 1:
             result.warnings.append("Vertebra too thin in z-direction for pedicle analysis")
@@ -590,9 +604,6 @@ class PedicleAnalyzer:
         left_areas: Dict[int, float] = {}
         right_areas: Dict[int, float] = {}
 
-        # Vertebra centroid in index space (x).
-        indices_zyx = np.argwhere(binary)
-        centroid_x_idx = float(indices_zyx[:, 2].mean())
         body_center = self._estimate_body_center(binary, indices_zyx)
         result.vertebral_body_center = body_center
         body_center_ijk: Optional[Tuple[float, float, float]] = None
@@ -641,15 +652,24 @@ class PedicleAnalyzer:
 
         # --- Primary: coronal cross-section isthmus search ------------------
         coronal_found = False
+        earlier_coronal: Dict[str, dict] = {}
         if body_center_ijk is not None:
+            earlier = PedicleAnalysisResult(vertebra=vertebra, vertebral_body_center=body_center)
             for side in ("left", "right"):
                 if side in label_sides:
                     continue
+                if vertebra.label == 27:
+                    old = self._find_pedicle_coronal(binary, body_center_ijk, (z_min, z_max), side)
+                    if old is not None:
+                        earlier_coronal[side] = old
+                        self._record_side(earlier, side, old)
+                        earlier.success = True
                 found = self._find_pedicle_coronal(
                     binary,
                     body_center_ijk,
                     (z_min, z_max),
                     side,
+                    l5=vertebra.label == 27,
                 )
                 if found is None:
                     held_warnings.append(
@@ -658,6 +678,9 @@ class PedicleAnalyzer:
                     continue
                 coronal_found = True
                 self._record_side(result, side, found)
+            if earlier.success:
+                self._apply_plausibility_gate(earlier, binary)
+                result.earlier_l5_coronal = earlier
 
         # Name the paths that actually produced the recorded geometry; the axial
         # pass appends itself below if it contributes a side.
@@ -684,6 +707,8 @@ class PedicleAnalyzer:
             return result
 
         # --- Fallback: axial connected-component search ---------------------
+        sx, sy, _ = self._spacing
+        voxel_area_mm2 = sx * sy
         for z in range(z_min, z_max + 1):
             axial_slice = binary[z]
             if axial_slice.sum() == 0:
@@ -697,53 +722,34 @@ class PedicleAnalyzer:
             # Collect per-component info.
             components = []
             for comp_id in range(1, n_components + 1):
-                comp_mask = labeled == comp_id
-                comp_coords = np.argwhere(comp_mask)  # (N, 2) -> (y, x)
-                area = comp_coords.shape[0]
-                cx = float(comp_coords[:, 1].mean())
-                components.append(
-                    {"id": comp_id, "mask": comp_mask, "coords": comp_coords,
-                     "area": area, "cx": cx}
-                )
+                components.append(np.argwhere(labeled == comp_id))  # (N, 2) -> (y, x)
 
             # Sort by area descending — largest is typically the vertebral body.
-            components.sort(key=lambda c: c["area"], reverse=True)
+            components.sort(key=len, reverse=True)
 
             # The vertebral body is the largest component whose centroid is
             # close to the overall centroid.  Pedicles are the smaller
             # components on each side.
-            pedicle_candidates = components[1:]
-
-            for pc in pedicle_candidates:
-                # Minimum pedicle size guard (avoid noise).
-                if pc["area"] < 3:
+            for yx in components[1:]:
+                area = len(yx)
+                width_mm = (np.ptp(yx[:, 1]) + 1) * sx
+                if area * voxel_area_mm2 < self.MIN_PEDICLE_AREA_MM2:
                     continue
-                yx = pc["coords"]  # (N, 2) y,x
-                zyx = np.column_stack([np.full(yx.shape[0], z), yx])  # (N, 3) z,y,x
-
-                # Determine left/right using LPS coordinates
-                # In LPS, +X = patient Left, -X = patient Right
-                pc_center_lps = self._ijk_to_lps(
-                    int(round(pc["cx"])),
-                    int(round(float(yx[:, 0].mean()))),
-                    z,
-                )
-                centroid_lps = self._ijk_to_lps(
-                    int(round(centroid_x_idx)),
-                    int(round(float(indices_zyx[:, 1].mean()))),
-                    z,
-                )
-                if pc_center_lps[0] > centroid_lps[0]:
+                if width_mm < self.MIN_SLICE_WIDTH_MM:
+                    continue
+                zyx = np.column_stack([np.full(area, z), yx])
+                center = self._indices_centroid_lps(zyx)
+                if body_center is None or center[1] < body_center[1]:
+                    continue
+                if center[0] > body_center[0]:
                     # +X in LPS = patient Left
                     left_voxels_zyx.append(zyx)
-                    left_areas[z] = left_areas.get(z, 0) + pc["area"]
-                else:
+                    left_areas[z] = left_areas.get(z, 0) + area
+                elif center[0] < body_center[0]:
                     right_voxels_zyx.append(zyx)
-                    right_areas[z] = right_areas.get(z, 0) + pc["area"]
+                    right_areas[z] = right_areas.get(z, 0) + area
 
         # Analyze each side independently.
-        sx, sy, _ = self._spacing
-        voxel_area_mm2 = sx * sy
         axial_found = False
 
         for side, voxels_list, areas_dict, _set_center, _set_axis, _set_width in [
@@ -757,8 +763,6 @@ class PedicleAnalyzer:
             if not voxels_list:
                 held_warnings.append((side, f"No {side} pedicle detected"))
                 continue
-            axial_found = True
-
             all_voxels = np.vstack(voxels_list)  # (M, 3) z,y,x
 
             # --- Isthmus: slice with minimum cross-section area ---
@@ -774,6 +778,13 @@ class PedicleAnalyzer:
                 isthmus_voxels = all_voxels
 
             isthmus_center = self._indices_centroid_lps(isthmus_voxels)
+            if (
+                vertebra.label == 27 and body_center is not None
+                and abs(isthmus_center[0] - body_center[0]) < self.MIN_LATERAL_MM
+            ):
+                held_warnings.append((side, f"No {side} pedicle detected"))
+                continue
+            axial_found = True
 
             # --- Pedicle axis via PCA ---
             # Use voxels within a few slices of the isthmus.
@@ -815,6 +826,14 @@ class PedicleAnalyzer:
                 result.right_pedicle_width = width
                 result.right_width_lower_bound_mm = width
 
+        # Retain the primary and axial L5 measurements when either succeeds.
+        # A thin corridor that both missed can still use the earlier search.
+        for side, found in earlier_coronal.items():
+            if self._recorded_center(result, side) is None:
+                self._record_side(result, side, found)
+                if "coronal_isthmus" not in methods:
+                    methods.append("coronal_isthmus")
+
         if axial_found:
             methods.append("axial_components")
 
@@ -830,6 +849,35 @@ class PedicleAnalyzer:
         self._aim_s1_axes(result, binary)
         self._apply_plausibility_gate(result, binary)
         return result
+
+    def _drop_remote_components(
+        self, binary: np.ndarray, indices_zyx: np.ndarray,
+    ) -> np.ndarray:
+        """Discard detached fragments far from the largest component in the analysis mask."""
+        start = indices_zyx.min(axis=0)
+        stop = indices_zyx.max(axis=0) + 1
+        crop = binary[tuple(slice(lo, hi) for lo, hi in zip(start, stop, strict=True))]
+        labeled, count = ndi.label(crop)
+        if count <= 1:
+            return indices_zyx
+
+        largest = int(np.argmax(np.bincount(labeled.ravel())[1:])) + 1
+        boxes = ndi.find_objects(labeled)
+        main_box = boxes[largest - 1]
+        keep = np.ones(count + 1, dtype=bool)
+        keep[0] = False
+        spacing_zyx = self._spacing[::-1]
+        for component, box in enumerate(boxes, start=1):
+            gap_zyx_mm = [
+                max(0, main.start - part.stop, part.start - main.stop) * spacing
+                for main, part, spacing in zip(main_box, box, spacing_zyx, strict=True)
+            ]
+            keep[component] = np.linalg.norm(gap_zyx_mm) <= self.MAX_COMPONENT_GAP_MM
+        if keep[1:].all():
+            return indices_zyx
+
+        crop[:] = keep[labeled]
+        return np.argwhere(crop) + start
 
     def _report_held_warnings(
         self,
@@ -1318,17 +1366,17 @@ class PedicleAnalyzer:
         body_center_ijk: Tuple[float, float, float],
         z_range: Tuple[int, int],
         side: str,
+        *,
+        l5: bool = False,
     ) -> Optional[Dict[str, object]]:
         """Locate one pedicle by scanning coronal cross-sections.
 
         The scan walks posteriorly from the vertebral body centre.  It
-        leaves the body at the first slice behind the posterior body
-        wall where nothing reaches the midline, and stops at the
-        spinolaminar junction — the first slice after that where
-        something reaches the midline again.  Everything in between is
-        recorded, which is the pedicle *and*, while the laminae stay
-        clear of the midline, the anterior part of the laminar arch:
-        the recorded run is not pedicle-only.
+        leaves the body at the first slice where the midline opens near
+        body-centre height. The walk ends at the next closure or at
+        ``PEDICLE_SEGMENT_DEPTH_MM`` behind that opening. At L5, sparse
+        midline remnants count as open. Only the first
+        ``L5_ISTHMUS_DEPTH_MM`` behind the opening can supply the isthmus.
 
         The two measurements are taken from different subsets of it:
 
@@ -1351,6 +1399,8 @@ class PedicleAnalyzer:
             Inclusive ``(z_min, z_max)`` index range of the vertebra.
         side:
             ``"left"`` (+X in LPS) or ``"right"`` (-X in LPS).
+        l5:
+            Apply L5-specific posterior wall and isthmus criteria.
 
         Returns
         -------
@@ -1363,34 +1413,46 @@ class PedicleAnalyzer:
             range the axis was fitted over); ``None`` when fewer than
             two pedicle cross-sections were found.
         """
-        sx, _, sz = self._spacing
-        cx = float(body_center_ijk[0])
-        j_start = int(round(body_center_ijk[1]))
+        sx, sy, sz = self._spacing
+        cx, cy, cz = body_center_ijk
+        body_center_lps = self._continuous_ijk_to_lps(*body_center_ijk)
+        j_start = int(round(cy))
         lateral_sign = 1.0 if side == "left" else -1.0
         band = max(1, int(round(self.MIDLINE_BAND_MM / sx)))
+        band_center = int(round(cx))
+        lo = max(0, band_center - band)
+        hi = min(binary.shape[2], band_center + band + 1)
+        z_half = self.MIDLINE_Z_HALF_HEIGHT_MM / sz
+        z_lo = max(z_range[0], math.ceil(cz - z_half))
+        z_hi = min(z_range[1], math.floor(cz + z_half)) + 1
+        midline_counts = np.count_nonzero(binary[z_lo:z_hi, j_start:, lo:hi], axis=(0, 2))
+        body_peak = 0
+        open_limit = 0.0
         records: List[Tuple[int, float, np.ndarray]] = []
-        body_ended = False
+        opening_j = None
         previous_zx_mm: Optional[Tuple[float, float]] = None
         gap = 0
 
         for j in range(j_start, binary.shape[1]):
             coronal = binary[:, j, :]  # (z, x)
+            if opening_j is not None and (j - opening_j) * sy >= self.PEDICLE_SEGMENT_DEPTH_MM:
+                break
             if not coronal.any():
-                if body_ended and records:
+                if records:
                     break
                 continue
 
+            occupancy = midline_counts[j - j_start]
+            if opening_j is None:
+                if l5:
+                    body_peak = max(body_peak, occupancy)
+                    open_limit = body_peak * self.L5_MIDLINE_OCCUPANCY_FRACTION
+                if occupancy > open_limit:
+                    continue
+                opening_j = j
+            elif occupancy > open_limit:
+                break
             labeled, n_components = ndi.label(coronal)
-            band_center = int(round(cx))
-            lo = max(0, band_center - band)
-            hi = min(coronal.shape[1], band_center + band + 1)
-            midline_ids = set(np.unique(labeled[:, lo:hi])) - {0}
-            if not body_ended:
-                if midline_ids:
-                    continue          # still inside the vertebral body
-                body_ended = True     # posterior body wall passed
-            elif midline_ids:
-                break                 # lamina / spinous process reached
 
             candidates: List[Tuple[float, np.ndarray, float, float]] = []
             for comp_id in range(1, n_components + 1):
@@ -1402,10 +1464,13 @@ class PedicleAnalyzer:
                 ) * sx
                 if width_mm < self.MIN_SLICE_WIDTH_MM:
                     continue          # a stair-step sliver, not a pedicle
-                lateral_mm = (float(coords[:, 1].mean()) - cx) * sx * lateral_sign
+                if l5 and (np.ptp(coords[:, 0]) + 1) * sz < self.MIN_CORONAL_HEIGHT_MM:
+                    continue
+                z_mean, x_mean = coords.mean(axis=0)
+                center_lps = self._continuous_ijk_to_lps(x_mean, j, z_mean)
+                lateral_mm = (center_lps[0] - body_center_lps[0]) * lateral_sign
                 if not self.MIN_LATERAL_MM <= lateral_mm <= self.MAX_LATERAL_MM:
                     continue
-                z_mean = float(coords[:, 0].mean())
                 margin = self.Z_RANGE_MARGIN_MM / sz
                 if not z_range[0] - margin <= z_mean <= z_range[1] + margin:
                     continue
@@ -1414,7 +1479,7 @@ class PedicleAnalyzer:
                         lateral_mm,
                         coords,
                         z_mean * sz,
-                        float(coords[:, 1].mean()) * sx,
+                        x_mean * sx,
                     )
                 )
 
@@ -1436,14 +1501,19 @@ class PedicleAnalyzer:
             )
             records.append((j, chosen.shape[0] * sx * sz, chosen))
 
-        if len(records) < 2:
+        isthmus_records = records
+        if l5 and opening_j is not None:
+            isthmus_records = [
+                rec for rec in records if (rec[0] - opening_j) * sy < self.L5_ISTHMUS_DEPTH_MM
+            ]
+        if len(isthmus_records) < 2:
             return None
 
         # Isthmus = narrowest cross-section.  A corridor of uniform calibre
         # ties across several slices, so take the middle of the tied
         # minimum-area records (which need not be contiguous).
-        min_area = min(area for _, area, _ in records)
-        tied_indices = [i for i, record in enumerate(records) if record[1] == min_area]
+        min_area = min(area for _, area, _ in isthmus_records)
+        tied_indices = [i for i, record in enumerate(isthmus_records) if record[1] == min_area]
         isthmus_index = tied_indices[len(tied_indices) // 2]
         isthmus_j, _, coords = records[isthmus_index]
 
@@ -1492,13 +1562,13 @@ class PedicleAnalyzer:
         lo_index, hi_index = self._extend_axis_window(records, lo_index, hi_index)
 
         axis = self._fit_axis_through_centroids(records[lo_index:hi_index + 1])
-        if axis is None:
+        if axis is None or (l5 and lateral_sign * axis[0] * axis[1] < 0.0):
             # Too few slices, a corridor whose centroids do not track the AP
             # direction, or one that climbs out of the axial plane faster than
             # it advances — fall back on body centre -> isthmus.
-            axis = self._body_centre_axis(
-                center, self._continuous_ijk_to_lps(*body_center_ijk)
-            )
+            # Also refuse an L5 fit that points medially towards the posterior
+            # entry and would diverge on insertion.
+            axis = self._body_centre_axis(center, body_center_lps)
         if axis[1] < 0:
             axis = -axis
 

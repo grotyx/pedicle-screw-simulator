@@ -606,6 +606,8 @@ class ScrewGrader:
         label: int,
         side: Optional[str] = None,
         entry_zone_mm: float = 0.0,
+        *,
+        minimum_clearance_mm: Optional[float] = None,
     ) -> BatchResult:
         """Grade many candidate trajectories at once.
 
@@ -635,6 +637,10 @@ class ScrewGrader:
         ``breach_mm``/``min_wall_mm``.
 
         ``entry_zone_mm`` behaves exactly as in :meth:`grade`, per candidate.
+
+        With ``minimum_clearance_mm``, rows that fail strict containment or the
+        clearance on an exact subset of the sample grid may be marked as
+        rejected (infinite breach). Every surviving row retains its full grade.
         """
         self._validate_side(side)
         starts = np.asarray(entries, dtype=np.float64).reshape(-1, 3)
@@ -655,14 +661,14 @@ class ScrewGrader:
         cache = self._grade_cache.get()
         if cache is None:
             measurements = self._batch_measurements(
-                starts, deltas, lengths, diameter_mm, label, side, n_samples,
+                starts, deltas, lengths, diameter_mm, label, side, n_samples, minimum_clearance_mm,
             )
         else:
             # Sampling a subset must keep the original batch's grid, which
             # depends on the longest candidate after the cortical entry shift.
-            rows = cache.batch.setdefault((diameter_mm, label, side, n_samples), {})
+            rows = cache.batch.setdefault((diameter_mm, label, side, n_samples, minimum_clearance_mm), {})
             measurements = self._cached_batch_measurements(
-                rows, starts, deltas, lengths, diameter_mm, label, side, n_samples,
+                rows, starts, deltas, lengths, diameter_mm, label, side, n_samples, minimum_clearance_mm,
             )
         result = BatchResult(*measurements)
 
@@ -682,14 +688,14 @@ class ScrewGrader:
     def _cached_batch_measurements(
         self, rows: Dict[bytes, bytes], starts: np.ndarray, deltas: np.ndarray,
         lengths: np.ndarray, diameter_mm: float, label: int, side: Optional[str],
-        n_samples: int,
+        n_samples: int, minimum_clearance_mm: Optional[float],
     ) -> Tuple[np.ndarray, ...]:
         keys = [row.tobytes() for row in np.column_stack((starts, deltas))]
         missing = [i for i, key in enumerate(keys) if key not in rows]
         if missing:
             measurements = self._batch_measurements(
                 starts[missing], deltas[missing], lengths[missing],
-                diameter_mm, label, side, n_samples,
+                diameter_mm, label, side, n_samples, minimum_clearance_mm,
             )
             for index, row in zip(missing, np.column_stack(measurements), strict=True):
                 rows[keys[index]] = row.tobytes()
@@ -701,6 +707,7 @@ class ScrewGrader:
     def _batch_measurements(
         self, starts: np.ndarray, deltas: np.ndarray, lengths: np.ndarray,
         diameter_mm: float, label: int, side: Optional[str], n_samples: int,
+        minimum_clearance_mm: Optional[float] = None,
     ) -> Tuple[np.ndarray, ...]:
         count = len(starts)
         per_step = 1 + max(0, self._radial)
@@ -714,6 +721,38 @@ class ScrewGrader:
         offsets = self._batch_radial_offsets(directions, float(diameter_mm) / 2.0)
         membership, degenerate = self._sample_membership(directions, offsets, side)
 
+        if minimum_clearance_mm is not None and n_samples > 6:
+            fractions = np.linspace(0.0, 1.0, n_samples)[np.linspace(0, n_samples - 1, 6, dtype=int)]
+            keep = np.empty(count, dtype=bool)
+            chunk = max(1, MAX_BATCH_SAMPLE_POINTS // (len(fractions) * per_step))
+            maps = self._maps_for(label)
+            for lo in range(0, count, chunk):
+                section = slice(lo, lo + chunk)
+                points = self._batch_points(starts[section], deltas[section], offsets[section], fractions)
+                indices, inside = self._indices(points.reshape(-1, 3))
+                outside, wall = self._lookup(maps, indices, inside)
+                good = (outside == 0.0) & (wall >= minimum_clearance_mm)
+                keep[section] = good.reshape(-1, len(fractions) * per_step).all(axis=1)
+            if not keep.all():
+                hu = NO_BONE_HU if self._ct_array is not None else np.nan
+                rejected = tuple(np.full(count, v) for v in (np.inf, 0., hu, hu, np.inf, np.inf, np.inf, 0.))
+                if keep.any():
+                    graded = self._grade_batch_chunks(
+                        starts[keep], deltas[keep], offsets[keep], n_samples, label,
+                        None if membership is None else membership[keep],
+                        None if degenerate is None else degenerate[keep],
+                    )
+                    for field, values in zip(rejected, graded, strict=True):
+                        field[keep] = values
+                return rejected
+        return self._grade_batch_chunks(starts, deltas, offsets, n_samples, label, membership, degenerate)
+
+    def _grade_batch_chunks(
+        self, starts: np.ndarray, deltas: np.ndarray, offsets: np.ndarray, n_samples: int,
+        label: int, membership: Optional[np.ndarray], degenerate: Optional[np.ndarray],
+    ) -> Tuple[np.ndarray, ...]:
+        count = len(starts)
+        per_step = 1 + offsets.shape[1]
         chunk = max(1, MAX_BATCH_SAMPLE_POINTS // (n_samples * per_step))
         parts: List[Tuple[np.ndarray, ...]] = [
             self._evaluate_slice(
@@ -910,13 +949,7 @@ class ScrewGrader:
         """One chunk of :meth:`evaluate_batch`, reduced along its sample axes."""
         count = starts.shape[0]
         per_step = 1 + offsets.shape[1]
-        t = np.linspace(0.0, 1.0, n_samples)
-        centres = starts[:, None, :] + deltas[:, None, :] * t[None, :, None]   # (C, S, 3)
-        points = np.empty((count, n_samples, per_step, 3), dtype=np.float64)
-        points[:, :, 0, :] = centres
-        if offsets.shape[1]:
-            points[:, :, 1:, :] = centres[:, :, None, :] + offsets[:, None, :, :]
-        flat = points.reshape(-1, 3)
+        flat = self._batch_points(starts, deltas, offsets, np.linspace(0.0, 1.0, n_samples)).reshape(-1, 3)
 
         indices, inside = self._indices(flat)
         d_out, d_in = self._lookup(self._maps_for(int(label)), indices, inside)
@@ -950,6 +983,16 @@ class ScrewGrader:
             breach_per_offset, wall_per_offset, breach, min_wall, membership, degenerate
         )
         return (breach, min_wall, mean_hu, min_hu, *directional)
+
+    @staticmethod
+    def _batch_points(
+        starts: np.ndarray, deltas: np.ndarray, offsets: np.ndarray, fractions: np.ndarray,
+    ) -> np.ndarray:
+        centres = starts[:, None, :] + deltas[:, None, :] * fractions[None, :, None]
+        points = np.empty((*centres.shape[:2], 1 + offsets.shape[1], 3), dtype=np.float64)
+        points[:, :, 0, :] = centres
+        points[:, :, 1:, :] = centres[:, :, None, :] + offsets[:, None, :, :]
+        return points
 
     @staticmethod
     def grade_from_breach(breach_mm: float) -> str:

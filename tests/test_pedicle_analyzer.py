@@ -430,16 +430,12 @@ def _make_notched_corridor_phantom(notch_slices: int, label: int = 28) -> sitk.I
 
 
 def _make_diagonal_axial_sliver_phantom(label: int = 28) -> sitk.Image:
-    """A vertebra whose left side is only reachable by the axial pass, drawn diagonally.
+    """A vertebra whose left side is only reachable by the axial pass.
 
     The right pedicle is a solid block joined to the body, so the coronal
-    search records it.  The left one is the same 3 x 3 mm sliver as
-    :func:`_make_one_sided_coronal_phantom` -- 9 mm2 per coronal
-    cross-section, under :attr:`PedicleAnalyzer.MIN_PEDICLE_AREA_MM2`, so the
-    coronal search never sees it and the side falls through to the axial
-    connected-component pass -- except that it climbs one z voxel for every
-    coronal slice it advances.  A PCA over that cloud runs 45 degrees up the
-    tube: AP enough to clear ``MIN_AXIS_AP_COMPONENT``, far too steep to drill.
+    search records it. The left tube has 18 mm² coronal sections and 24 mm²
+    interior axial sections. It rises three voxels per four posterior voxels,
+    so axial PCA clears the AP-component threshold but exceeds the tilt limit.
     """
     Z, Y, X = 60, 90, 90
     zz, yy, xx = np.mgrid[0:Z, 0:Y, 0:X]
@@ -447,8 +443,9 @@ def _make_diagonal_axial_sliver_phantom(label: int = 28) -> sitk.Image:
     right = (xx >= 26) & (xx < 38) & (yy >= 48) & (yy < 62) & (zz >= 26) & (zz < 38)
     arr = np.zeros((Z, Y, X), dtype=np.uint8)
     arr[body | right] = label
-    for t in range(14):
-        arr[31 + t:34 + t, 52 + t, 57:60] = label
+    for t in range(19):
+        z = 31 + (3 * t) // 4
+        arr[z:z + 3, 52 + t, 57:63] = label
     return sitk.GetImageFromArray(arr)
 
 
@@ -1324,7 +1321,7 @@ class TestAxialFallThrough:
         """The axial pass's PCA gets the same tilt guard as the other two paths.
 
         Its cloud is gathered slice by slice, so a corridor drawn diagonally
-        tips the principal axis 45 degrees out of the axial plane — past the
+        tips the principal axis about 37 degrees out of the axial plane — past the
         AP-component check, which only looks at ``axis[1]`` — and until now
         this path had no guard on it at all.
         """
@@ -1333,7 +1330,7 @@ class TestAxialFallThrough:
 
         assert result.method == "coronal_isthmus+axial_components"
         axis = np.asarray(result.left_pedicle_axis, dtype=float)
-        # Not the tube's own direction, which is [0, 0.707, 0.707]…
+        # The tube's own direction is about [0, 0.8, 0.6].
         assert abs(axis[2]) <= PedicleAnalyzer.MAX_AXIS_TILT_RATIO * abs(axis[1])
         assert abs(axis[2]) < 0.3
         # …but body centre -> isthmus, oriented posteriorly.
@@ -1988,3 +1985,135 @@ def test_s1_core_width_resists_a_one_slice_endplate_graze():
         assert getattr(result, f"{side}_pedicle_center")[2] == pytest.approx(36.0)
         assert getattr(result, f"{side}_width_lower_bound_mm") == pytest.approx(4.0)
         assert getattr(result, f"{side}_pedicle_width") > 5.0
+
+
+@pytest.mark.parametrize("side", ["left", "right"])
+@pytest.mark.parametrize("overlap", [False, True])
+def test_coronal_isthmus_stays_near_l5_body_wall(side, overlap):
+    binary = np.zeros((48, 70, 80), dtype=bool)
+    binary[10:38, 8:30, 20:61] = True
+    for x in (25, 50):
+        binary[18:32, 28:47, x:x + 9] = True
+        binary[21:32, 35, x:x + 9] = False
+        binary[22:28, 47:57, x:x + 9] = True
+    # A thin but broad shelf should not beat either pedicle by area.
+    binary[22:28, 56, 25:59] = True
+    if overlap:
+        # The inferior body and superior arch overlap in AP, closing the
+        # full-height midline even though the mid-body canal stays open.
+        binary[10:14, 29:51, 36:45] = True
+        binary[37:40, 46:57, 36:45] = True
+
+    analyzer = PedicleAnalyzer(sitk.GetImageFromArray(binary.astype(np.uint8) * 27))
+    found = analyzer._find_pedicle_coronal(binary, (40., 19., 24.), (10, 39), side)
+
+    assert found is not None
+    assert 30 <= found["isthmus_j"] < 45
+    assert found["isthmus_j"] != 35
+    assert found["height_mm"] >= 6.0
+    expected_x = 54.0 if side == "left" else 29.0
+    assert found["center_lps"][0] == pytest.approx(expected_x)
+
+
+@pytest.mark.parametrize("fragment", ["small_area", "thin", "anterior"])
+def test_axial_fallback_rejects_l5_fragments(fragment, monkeypatch):
+    arr = np.zeros((40, 96, 100), dtype=np.uint8)
+    arr[10:30, 20:40, 30:70] = 27
+    if fragment == "small_area":
+        region = np.s_[18:22, 44:45, 75:80]
+    elif fragment == "thin":
+        region = np.s_[18:22, 44:88, 75:76]
+    else:
+        region = np.s_[18:22, 10:18, 75:83]
+    arr[region] = 27
+    mask = sitk.GetImageFromArray(arr)
+    mask.SetSpacing((0.5, 1.0, 1.0))
+    analyzer = PedicleAnalyzer(mask)
+    monkeypatch.setattr(analyzer, "_find_pedicle_coronal", lambda *args, **kwargs: None)
+
+    result = analyzer.analyze_pedicle(analyzer.get_available_vertebrae()[0])
+
+    assert not result.success
+    assert result.left_pedicle_center is None
+    assert result.right_pedicle_center is None
+
+
+def test_far_l5_fragments_do_not_change_pedicle_geometry():
+    clean_mask = _make_connected_vertebra_mask()
+    array = np.pad(sitk.GetArrayFromImage(clean_mask), ((0, 90), (0, 0), (0, 0)))
+    array[90:114, 5:35, 20:42] = 27
+    array[120:125, 42:52, 40:48] = 27
+    fragmented_mask = sitk.GetImageFromArray(array)
+    clean = PedicleAnalyzer(clean_mask)
+    fragmented = PedicleAnalyzer(fragmented_mask)
+
+    expected = clean.analyze_pedicle(clean.get_available_vertebrae()[0])
+    result = fragmented.analyze_pedicle(fragmented.get_available_vertebrae()[0])
+
+    assert expected.success and result.success
+    assert result.vertebral_body_center == pytest.approx(expected.vertebral_body_center)
+    assert result.left_pedicle_center == pytest.approx(expected.left_pedicle_center)
+    assert result.right_pedicle_center == pytest.approx(expected.right_pedicle_center)
+    assert np.array_equal(sitk.GetArrayFromImage(fragmented_mask), array)
+
+
+@pytest.mark.parametrize("residual_midline", [False, True])
+def test_l5_isthmus_stays_in_the_first_neck_behind_the_body(residual_midline):
+    bone = np.zeros((44, 60, 80), dtype=np.uint8)
+    bone[10:35, 8:30, 16:65] = 27
+    for x in (22, 50):
+        bone[17:29, 28:38, x:x + 9] = 27
+        bone[19:27, 38:53, x:x + 7] = 27
+    if residual_midline:
+        # One occupied row in the body-height slab should not make the midline
+        # count as closed until the lamina. The remnant connects to the body.
+        bone[9:19, 28:47, 36:45] = 27
+
+    analyzer = PedicleAnalyzer(sitk.GetImageFromArray(bone))
+    result = analyzer.analyze_pedicle(analyzer.get_available_vertebrae()[0])
+
+    assert result.method == "coronal_isthmus"
+    for center, sign in ((result.left_pedicle_center, 1), (result.right_pedicle_center, -1)):
+        assert 30 <= center[1] < 35
+        assert sign * (center[0] - result.vertebral_body_center[0]) > 0
+
+
+def test_l5_axis_does_not_follow_a_pedicle_track_toward_the_opposite_entry():
+    bone = np.zeros((44, 60, 100), dtype=np.uint8)
+    bone[10:35, 8:30, 15:86] = 27
+    for y in range(28, 49):
+        # The posterior track turns medially on both sides.
+        x_left = 78 - (y - 28)
+        x_right = 22 + (y - 28)
+        bone[17:29, y, x_left - 3:x_left + 4] = 27
+        bone[17:29, y, x_right - 3:x_right + 4] = 27
+
+    analyzer = PedicleAnalyzer(sitk.GetImageFromArray(bone))
+    result = analyzer.analyze_pedicle(analyzer.get_available_vertebrae()[0])
+
+    assert result.method == "coronal_isthmus"
+    assert result.left_pedicle_axis[0] > 0.0
+    assert result.right_pedicle_axis[0] < 0.0
+    assert result.left_pedicle_axis[1] > 0.0
+    assert result.right_pedicle_axis[1] > 0.0
+
+
+def test_l5_records_earlier_coronal_geometry_without_replacing_primary():
+    analyzer = PedicleAnalyzer(_make_connected_vertebra_mask())
+    result = analyzer.analyze_pedicle(analyzer.get_available_vertebrae()[0])
+
+    earlier = result.earlier_l5_coronal
+    assert earlier is not None
+    assert earlier.left_pedicle_center[1] > result.left_pedicle_center[1]
+    assert earlier.right_pedicle_center[1] > result.right_pedicle_center[1]
+
+
+def test_l5_axial_fallback_rejects_the_near_midline_fragment_as_a_pedicle():
+    raw = sitk.GetArrayFromImage(_make_one_sided_coronal_phantom(label=27, with_left=False))
+    raw[31:34, 52:71, 46:49] = 27
+    analyzer = PedicleAnalyzer(sitk.GetImageFromArray(raw))
+
+    result = analyzer.analyze_pedicle(analyzer.get_available_vertebrae()[0])
+
+    assert result.right_pedicle_center is not None
+    assert result.left_pedicle_center is None

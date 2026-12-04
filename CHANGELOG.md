@@ -29,8 +29,8 @@ current version; every other place the version appears is derived from it.
   the target range carries a Safety warning. CBT is exempt because it
   diverges laterally by design.
 - Uncontained narrow screws allowed by the placement option are considered
-  only after exhausting trajectories that pass the narrow rule. The option
-  allows a craniocaudal breach within the selected grade at the smallest
+  after exhausting facet grade 0–1 trajectories that pass the narrow rule.
+  The option allows a craniocaudal breach within the selected grade at the smallest
   catalogue diameter, with the required medial clearance.
 - L5 length targets 80% of the estimated body depth intersected by the
   seated trajectory, with the longest feasible length as the fallback.
@@ -41,6 +41,25 @@ current version; every other place the version appears is derived from it.
 
 ### Fixed
 
+- Both traditional planners require the final entry and tip to stay on the
+  requested side of the vertebral body centre. CBT is exempt.
+- Traditional planning reports the same-side rule as the skip reason only
+  when an otherwise eligible trajectory fails that rule. Existing
+  containment and catalogue-diameter reasons are preserved.
+- The 6 mm minimum coronal height applies to the primary L5 search.
+  Other levels and the earlier L5 search can measure thinner corridors.
+- Both traditional planners exhaust facet grade 0–1 candidates, including
+  eligible opt-in narrow screws, before using a grade 2–3 facet fallback.
+- Pedicle analysis checks the coronal midline near body-centre height and
+  measures the isthmus just behind the posterior body wall. The axial fallback
+  rejects small, narrow and anterior fragments. Remote disconnected fragments
+  are excluded from vertebral measurements.
+- At L5, sparse midline voxels no longer delay the posterior body wall.
+  The isthmus comes from the first 5 mm behind the wall, and a centroid fit
+  that would diverge on insertion uses the body-to-isthmus axis.
+- Traditional L5 planning retries the earlier coronal geometry after a failed
+  search or before accepting a facet fallback. Grade A L5 searches reject
+  clearly uncontained candidates earlier using samples from the grading grid.
 - Traditional planning reuses identical grading results across sweeps, entry
   grids and width checks. When placing an uncontained narrow screw is enabled,
   competing candidates are ranked by facet tier (0 and 1 share a tier),

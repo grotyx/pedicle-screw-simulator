@@ -75,6 +75,7 @@ logger = logging.getLogger(__name__)
 
 # Sacrum label -- not suitable for pedicle screw planning.
 LEGACY_WIDTH_RECHECK_WARNING = "Prior pedicle width judgement used for planning — verify on CT"
+EARLIER_L5_CORONAL_WARNING = "Earlier L5 coronal geometry used for planning — verify on CT"
 
 _SACRUM_LABEL = 25
 
@@ -341,7 +342,43 @@ class AutoScrewPlanner:
         Returns ``None`` if planning fails (e.g. no pedicle detected,
         sacrum, no reachable entry point).
         """
-        return self._plan_screw(analysis, side)[0]
+        return self._plan_screw_with_earlier_l5(analysis, side)[0]
+
+    def _plan_screw_with_earlier_l5(
+        self, analysis: PedicleAnalysisResult, side: str,
+    ) -> Tuple[Optional[PlannedScrew], Optional[str]]:
+        planned, reason = self._plan_screw(analysis, side)
+        earlier = self._earlier_l5_analysis(analysis, side, planned)
+        if earlier is not None:
+            recovered, _ = self._plan_screw(earlier, side)
+            if recovered is not None and (
+                planned is None or int(recovered.metrics["facet_grade"]) < 2
+            ):
+                recovered.warnings.append(EARLIER_L5_CORONAL_WARNING)
+                return recovered, None
+        return planned, reason
+
+    def _earlier_l5_analysis(
+        self, analysis: PedicleAnalysisResult, side: str, planned: Optional[PlannedScrew],
+    ) -> Optional[PedicleAnalysisResult]:
+        earlier = analysis.earlier_l5_coronal
+        if earlier is None or (planned is not None and int(planned.metrics["facet_grade"]) < 2):
+            return None
+        center, axis, width = self._get_side_data(earlier, side)
+        if center is None or axis is None:
+            return None
+        primary_center, primary_axis, primary_width = self._get_side_data(analysis, side)
+        if (width == primary_width and np.array_equal(center, primary_center)
+                and np.array_equal(axis, primary_axis)):
+            return None
+        return replace(
+            earlier,
+            upper_endplate_normal=analysis.upper_endplate_normal,
+            endplate_fit_rmse_mm=analysis.endplate_fit_rmse_mm,
+            endplate_reference=analysis.endplate_reference,
+            reference_endplate_normal=analysis.reference_endplate_normal,
+            endplate_reference_levels=analysis.endplate_reference_levels,
+        )
 
     def _plan_screw(
         self,
@@ -383,6 +420,7 @@ class AutoScrewPlanner:
                         analysis, side, window, sizing=sizing, facet_fallback=facet_fallback,
                         rejections=rejections, body_centered=body_centered,
                         uncontained_fallback=uncontained_fallback,
+                        allow_facet_fallback=allow_facet_fallback,
                     )
                     if planned is not None and (
                         preferred_plan is None
@@ -403,6 +441,7 @@ class AutoScrewPlanner:
                     analysis, side, sizing=sizing, facet_fallback=facet_fallback,
                     rejections=rejections, body_centered=body_centered,
                     uncontained_fallback=uncontained_fallback,
+                    allow_facet_fallback=allow_facet_fallback,
                 )
                 reason = reason or failure
                 if planned is None:
@@ -418,17 +457,19 @@ class AutoScrewPlanner:
             self._warn_relaxed_window(relaxed_plan, label, window)
             return relaxed_plan, None
 
+        if uncontained_fallback and int(uncontained_fallback[0].metrics["facet_grade"]) < 2:
+            planned = uncontained_fallback[0]
+            self._warn_relaxed_window(planned, label, window)
+            return planned, None
         if allow_facet_fallback and trajectory_optimizer.FACET_FALLBACK_KEEP and facet_fallback:
             planned = facet_fallback[0]
             self._warn_relaxed_window(planned, label, window)
             return planned, None
-        if uncontained_fallback:
+        if allow_facet_fallback and trajectory_optimizer.FACET_FALLBACK_KEEP and uncontained_fallback:
             planned = uncontained_fallback[0]
-            grade = int(planned.metrics["facet_grade"])
-            if grade < 2 or (allow_facet_fallback and trajectory_optimizer.FACET_FALLBACK_KEEP):
-                self._warn_relaxed_window(planned, label, window)
-                return planned, None
-        if facet_fallback:
+            self._warn_relaxed_window(planned, label, window)
+            return planned, None
+        if facet_fallback or uncontained_fallback:
             return None, f"no {side} catalogue screw avoids cephalad facet violation"
         if trajectory_optimizer.NO_CONVERGING_TRAJECTORY in rejections:
             return None, trajectory_optimizer.NO_CONVERGING_TRAJECTORY
@@ -497,6 +538,7 @@ class AutoScrewPlanner:
         facet_fallback: List[PlannedScrew],
         uncontained_fallback: List[PlannedScrew],
         rejections: set[str],
+        allow_facet_fallback: bool,
         body_centered: bool = False,
     ) -> Tuple[Optional[PlannedScrew], Optional[str]]:
         """Validate the legacy candidates at each diameter before stepping down."""
@@ -588,6 +630,7 @@ class AutoScrewPlanner:
         failure = None
         failure_key = (math.inf, math.inf)
         best_plan = None
+        crossing_options: List[Tuple[np.ndarray, np.ndarray, float]] = []
 
         def contained_key(planned: PlannedScrew) -> Tuple:
             outside = self._planned_facet_priority(planned, level_window)[1]
@@ -612,12 +655,16 @@ class AutoScrewPlanner:
                     continue
 
                 for seated_head, seated_tip, facet_grade in self._legacy_seated_options(
-                    head, tip, diameter, label, side, length_target,
+                    head, tip, diameter, label, side, length_target, body_center[0],
                 ):
                     angle = self._compute_convergence_angle(seated_head, seated_tip, side)
                     if convergence_window is not None and not convergence_in_window(
                         angle, convergence_window
                     ):
+                        continue
+                    if facet_grade is None:
+                        if label not in trajectory_optimizer.LUMBOSACRAL_LABELS or angle >= 0.0:
+                            crossing_options.append((seated_head, seated_tip, diameter))
                         continue
 
                     notes = list(warnings)
@@ -692,6 +739,19 @@ class AutoScrewPlanner:
             return None, failure
         if not saw_target:
             return None, f"no {side} target point in the vertebral body"
+        for head, tip, diameter in crossing_options:
+            # These rays cannot enter the placement pool. Grade them only
+            # when the ordinary search cannot explain the skipped side.
+            crossed = self._finalise_screw(
+                vertebra, side, head, tip, diameter, pedicle_center, body_center,
+                pedicle_width=pedicle_width, narrow=narrow, width_uncertain=uncertain,
+            )
+            rejection, _ = self._legacy_trajectory_failure(crossed, side, narrow, uncertain)
+            if rejection is None and (
+                crossed.metrics["facet_grade"] < 2
+                or (allow_facet_fallback and trajectory_optimizer.FACET_FALLBACK_KEEP)
+            ):
+                return None, trajectory_optimizer.NO_IPSILATERAL_TRAJECTORY
         return None, f"no contained {side} screw diameter in the catalogue"
 
     def _legacy_entry_targets(
@@ -737,23 +797,36 @@ class AutoScrewPlanner:
     def _legacy_seated_options(
         self, head: np.ndarray, tip: np.ndarray, diameter: float, label: int, side: str,
         length_target: Optional[Callable[[np.ndarray, np.ndarray], Optional[float]]],
-    ) -> Iterator[Tuple[np.ndarray, np.ndarray, int]]:
+        midline_x: float,
+    ) -> Iterator[Tuple[np.ndarray, np.ndarray, Optional[int]]]:
+        """Yield seated rays, with no facet grade for rays excluded by the midline."""
+        side_sign = 1.0 if side == "left" else -1.0
         preferred = self._seat_head_and_extend(head, tip, diameter, label, side)
         alternate = self._seating_options(head, tip, diameter, label, side)
         seen = set()
         for start, end in chain((preferred,), alternate):
+            if side_sign * (start[0] - midline_x) <= 0.0:
+                yield start, end, None
+                continue
             if length_target is not None:
-                end = self._retarget_l5_length(start, end, diameter, side, length_target)
+                end = self._retarget_l5_length(start, end, diameter, side, length_target, midline_x)
             key = tuple(np.concatenate((start, end)))
             if key in seen:
                 continue
             seen.add(key)
-            grade, _ = facet_violation_grade(self._grader, start, end, diameter, label)
-            yield start, end, grade
-            if grade >= 2:
-                for shorter_head, shorter_tip in self._shorter_seated_options(start, end, diameter, label, side):
+            if side_sign * (end[0] - midline_x) > 0.0:
+                grade, _ = facet_violation_grade(self._grader, start, end, diameter, label)
+                yield start, end, grade
+                if grade < 2:
+                    continue
+            else:
+                yield start, end, None
+            for shorter_head, shorter_tip in self._shorter_seated_options(start, end, diameter, label, side):
+                if side_sign * (shorter_tip[0] - midline_x) > 0.0:
                     grade, _ = facet_violation_grade(self._grader, shorter_head, shorter_tip, diameter, label)
                     yield shorter_head, shorter_tip, grade
+                else:
+                    yield shorter_head, shorter_tip, None
 
     def _legacy_trajectory_failure(
         self, planned: PlannedScrew, side: str, narrow: bool, uncertain: bool,
@@ -798,6 +871,7 @@ class AutoScrewPlanner:
         diameter: float,
         side: str,
         measure: Callable[[np.ndarray, np.ndarray], Optional[float]],
+        midline_x: float,
     ) -> np.ndarray:
         """Choose a catalogue length on the final ray while preserving its safety."""
         direction = (target - entry) / np.linalg.norm(target - entry)
@@ -810,9 +884,11 @@ class AutoScrewPlanner:
 
         baseline = self._medial_breach_key(entry, target, diameter, 27, side)
         fitting = (size for size in self.config.implant_lengths_mm if size <= longest + 1e-9)
+        side_sign = 1.0 if side == "left" else -1.0
         for size in sorted(fitting, key=lambda size: length_target_key(size, desired)):
             tip = entry + direction * size
-            if (self._medial_breach_key(entry, tip, diameter, 27, side) <= baseline
+            if (side_sign * (tip[0] - midline_x) > 0.0
+                    and self._medial_breach_key(entry, tip, diameter, 27, side) <= baseline
                     and facet_violation_grade(self._grader, entry, tip, diameter, 27)[0] < 2):
                 return tip
         return target
@@ -1371,7 +1447,7 @@ class AutoScrewPlanner:
                 for side in side_list:
                     if not reporter.start(analysis.vertebra.name, side):
                         break
-                    planned, reason = self._plan_screw(analysis, side)
+                    planned, reason = self._plan_screw_with_earlier_l5(analysis, side)
                     if planned is not None:
                         results.append(planned)
                     else:
@@ -1413,13 +1489,18 @@ class AutoScrewPlanner:
         sizing_by_key: Dict[Tuple[str, str], PedicleAnalysisResult] = {}
 
         # `optimize_screw` otherwise builds itself an AutoScrewPlanner per
-        # pedicle, each copying the whole CT and mask.  Ours is interchangeable
-        # with that one exactly when the grader holds our own volumes -- which
-        # it does not when the caller supplied a grader over a different pair.
+        # pedicle, each copying the whole CT and mask. Its entry search and
+        # diameter rules also work with our planner when the grader has no CT
+        # and the two grids are identical. The entry search indexes the mask
+        # using the CT transform, and all optimization grades use the grader.
+        grader_ct = self._grader.ct_image()
         reusable = (
             self
             if self._grader.mask_image() is self._mask
-            and self._grader.ct_image() is self._ct
+            and (
+                grader_ct is self._ct
+                or (grader_ct is None and self._ct.IsSameImageGeometryAs(self._mask, 0.0, 0.0))
+            )
             else None
         )
 
@@ -1435,54 +1516,7 @@ class AutoScrewPlanner:
                 rejections: set[str] = set()
                 rejections_by_side[vertebra.label, side] = rejections
 
-                def search(
-                    sizing: PedicleAnalysisResult, side: str, rejections: set[str],
-                ) -> List[Candidate]:
-                    return optimize_screw(
-                        self._grader, sizing, side, self.config, self.config.weights,
-                        top_k=_CONSTRUCT_TOP_K, planner=reusable,
-                        narrow=self._is_narrow_side(sizing, side), rejections=rejections,
-                    )
-
-                sizing = analysis
-                window = level_convergence_window(vertebra.label, self.config)
-
-                def priority(candidate: Candidate, window=window) -> Tuple[int, bool]:
-                    return facet_fallback_priority(
-                        candidate.facet_grade if candidate.facet_grade >= 2 else 0,
-                        candidate.convergence_deg, window,
-                    )
-
-                def retry_key(candidate: Candidate, label=vertebra.label, window=window) -> Tuple:
-                    facet, outside = priority(candidate)
-                    rank = candidate_selection_key(candidate, label, window)
-                    if outside:
-                        return facet, outside, *rank
-                    if facet >= 2:
-                        return facet, outside, *rank[:-1]
-                    return facet, outside
-
-                try:
-                    with self._grader.cache_grades():
-                        candidates = search(analysis, side, rejections)
-                        if not candidates or priority(candidates[0]) != (0, False):
-                            prior = self._legacy_width_analysis(analysis, side)
-                            if prior is not None:
-                                recovered = search(prior, side, rejections)
-                                if recovered and (
-                                    not candidates or retry_key(recovered[0]) < retry_key(candidates[0])
-                                ):
-                                    sizing = prior
-                                    candidates = recovered
-                                    for item in candidates:
-                                        item.warnings.append(LEGACY_WIDTH_RECHECK_WARNING)
-                except Exception:   # pragma: no cover - defensive
-                    logger.exception(
-                        "Optimizer failed for %s %s; falling back to the legacy planner",
-                        vertebra.name,
-                        side,
-                    )
-                    continue
+                candidates, sizing = self._optimize_side(analysis, side, rejections, reusable)
                 if candidates:
                     per_screw[key] = candidates
                     sizing_by_key[key] = sizing
@@ -1501,35 +1535,25 @@ class AutoScrewPlanner:
         for analysis, side in visited:
             key = keys.get((analysis.vertebra.label, side))
             candidate = chosen.get(key) if key is not None else None
-            if candidate is None:
-                planned, reason = self._legacy_fallback(analysis, side)
-            else:
-                planned, reason = self._screw_from_candidate(
-                    analysis, side, candidate, sizing=sizing_by_key[key],
+            sizing = sizing_by_key[key] if key is not None else analysis
+            planned, reason = self._finish_optimized_side(analysis, side, candidate, sizing)
+            earlier = self._earlier_l5_analysis(analysis, side, planned)
+            if earlier is not None:
+                rejections = rejections_by_side.setdefault((analysis.vertebra.label, side), set())
+                retries, retry_sizing = self._optimize_side(earlier, side, rejections, reusable)
+                window = level_convergence_window(earlier.vertebra.label, self.config)
+                retry = min(
+                    retries, key=lambda c: candidate_selection_key(c, earlier.vertebra.label, window),
+                    default=None,
                 )
-                label = analysis.vertebra.label
-                window = level_convergence_window(label, self.config)
-                if planned is not None:
-                    grade, outside = self._planned_facet_priority(planned, window)
-                    tier = (grade if grade >= 2 else 0, outside)
-                if planned is not None and (tier != (0, False) or planned.breach_mm > 0.0):
-                    legacy, _ = self._plan_screw(analysis, side)
-                    if legacy is not None and UNCONTAINED_NARROW_WARNING not in legacy.warnings:
-                        grade, outside = self._planned_facet_priority(legacy, window)
-                        legacy_tier = (grade if grade >= 2 else 0, outside)
-                        # The modes have different objective scales. Confidence
-                        # is their common score when two fallbacks tie.
-                        legacy_key = self._planned_safety_key(legacy, label, window)
-                        planned_key = self._planned_safety_key(planned, label, window)
-                        if legacy_tier < tier or (
-                            legacy_tier == tier and (
-                                legacy_key < planned_key
-                                or ((grade >= 2 or outside) and legacy_key == planned_key
-                                    and legacy.confidence > planned.confidence)
-                            )
-                        ):
-                            legacy.warnings.append("Legacy trajectory used after comparing planning alternatives")
-                            planned = legacy
+                recovered, _ = self._finish_optimized_side(
+                    earlier, side, retry, retry_sizing,
+                )
+                if recovered is not None and (
+                    planned is None or int(recovered.metrics["facet_grade"]) < 2
+                ):
+                    recovered.warnings.append(EARLIER_L5_CORONAL_WARNING)
+                    planned = recovered
             if planned is not None:
                 results.append(planned)
             else:
@@ -1540,10 +1564,114 @@ class AutoScrewPlanner:
                     reason = trajectory_optimizer.NO_CONVERGING_TRAJECTORY
                 elif "facet" in rejections and trajectory_optimizer.NO_CONVERGING_TRAJECTORY != reason:
                     reason = f"no {side} catalogue screw avoids cephalad facet violation"
+                elif (trajectory_optimizer.NO_IPSILATERAL_TRAJECTORY in rejections
+                      and "no contained " not in (reason or "")):
+                    reason = trajectory_optimizer.NO_IPSILATERAL_TRAJECTORY
                 self._record_skip(analysis.vertebra.name, side, reason)
 
         self._stamp_construct_alignment(results)
         return results
+
+    def _optimize_side(
+        self, analysis: PedicleAnalysisResult, side: str, rejections: set[str],
+        reusable: Optional[AutoScrewPlanner],
+    ) -> Tuple[List[Candidate], PedicleAnalysisResult]:
+        def search(sizing: PedicleAnalysisResult) -> List[Candidate]:
+            return optimize_screw(
+                self._grader, sizing, side, self.config, self.config.weights,
+                top_k=_CONSTRUCT_TOP_K, planner=reusable,
+                narrow=self._is_narrow_side(sizing, side), rejections=rejections,
+            )
+
+        label = analysis.vertebra.label
+        window = level_convergence_window(label, self.config)
+
+        def retry_key(candidate: Candidate) -> Tuple:
+            facet, outside = facet_fallback_priority(
+                candidate.facet_grade if candidate.facet_grade >= 2 else 0,
+                candidate.convergence_deg, window,
+            )
+            rank = candidate_selection_key(candidate, label, window)
+            if outside:
+                return facet, outside, *rank
+            if facet >= 2:
+                return facet, outside, *rank[:-1]
+            return facet, outside
+
+        try:
+            with self._grader.cache_grades():
+                candidates = search(analysis)
+                if not candidates or retry_key(candidates[0]) != (0, False):
+                    prior = self._legacy_width_analysis(analysis, side)
+                    if prior is not None and not (
+                        not candidates and self._exhausted_narrow_retry(analysis, prior, side)
+                    ):
+                        recovered = search(prior)
+                        if recovered and (
+                            not candidates or retry_key(recovered[0]) < retry_key(candidates[0])
+                        ):
+                            for item in recovered:
+                                item.warnings.append(LEGACY_WIDTH_RECHECK_WARNING)
+                            return recovered, prior
+                return candidates, analysis
+        except Exception:   # pragma: no cover - defensive
+            logger.exception(
+                "Optimizer failed for %s %s; falling back to the legacy planner",
+                analysis.vertebra.name, side,
+            )
+            return [], analysis
+
+    def _exhausted_narrow_retry(
+        self, analysis: PedicleAnalysisResult, prior: PedicleAnalysisResult, side: str,
+    ) -> bool:
+        # A failed normal-width search already swept the wide grid. At Grade A
+        # the narrow policy requires the same containment and wall clearance.
+        if (analysis.vertebra.label != 27 or self.config.accepted_breach_grade != "A"
+                or self._is_narrow_side(analysis, side) or not self._is_narrow_side(prior, side)):
+            return False
+        name = analysis.vertebra.name
+        normal = self._candidate_diameters(self._get_side_data(analysis, side)[2], name, False)
+        narrow = self._candidate_diameters(self._get_side_data(prior, side)[2], name, True)
+        return set(narrow).issubset(normal)
+
+    def _finish_optimized_side(
+        self, analysis: PedicleAnalysisResult, side: str, candidate: Optional[Candidate],
+        sizing: PedicleAnalysisResult,
+    ) -> Tuple[Optional[PlannedScrew], Optional[str]]:
+        if candidate is None:
+            return self._legacy_fallback(analysis, side)
+        planned, reason = self._screw_from_candidate(
+            analysis, side, candidate, sizing=sizing,
+        )
+        label = analysis.vertebra.label
+        window = level_convergence_window(label, self.config)
+        if planned is not None:
+            grade, outside = self._planned_facet_priority(planned, window)
+            tier = (grade if grade >= 2 else 0, outside)
+        if planned is not None and (tier != (0, False) or planned.breach_mm > 0.0):
+            legacy, _ = self._plan_screw(analysis, side)
+            if legacy is not None:
+                grade, outside = self._planned_facet_priority(legacy, window)
+                opt_in = UNCONTAINED_NARROW_WARNING in legacy.warnings
+                if opt_in:
+                    prefer_legacy = tier[0] >= 2 and grade < 2
+                else:
+                    legacy_tier = (grade if grade >= 2 else 0, outside)
+                    # The modes have different objective scales. Confidence
+                    # is their common score when two fallbacks tie.
+                    legacy_key = self._planned_safety_key(legacy, label, window)
+                    planned_key = self._planned_safety_key(planned, label, window)
+                    prefer_legacy = legacy_tier < tier or (
+                        legacy_tier == tier and (
+                            legacy_key < planned_key
+                            or ((grade >= 2 or outside) and legacy_key == planned_key
+                                and legacy.confidence > planned.confidence)
+                        )
+                    )
+                if prefer_legacy:
+                    legacy.warnings.append("Legacy trajectory used after comparing planning alternatives")
+                    planned = legacy
+        return planned, reason
 
     @staticmethod
     def _construct_key(

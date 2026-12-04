@@ -1074,3 +1074,29 @@ def test_batch_cache_preserves_sampling_grid_and_row_order(monkeypatch):
     for field, expected in vars(nearby).items():
         np.testing.assert_array_equal(getattr(mixed, field), expected)
     assert [len(call.args[0]) for call in batch.call_args_list] == [1, 2, 2, 1, 2]
+
+
+def test_containment_prefilter_keeps_survivor_grades_and_uses_fewer_full_rows(monkeypatch):
+    from unittest.mock import Mock
+
+    bone = np.zeros((24, 48, 24), dtype=np.uint8)
+    bone[2:22, 2:46, 2:22] = 27
+    mask = sitk.GetImageFromArray(bone)
+    ct = sitk.GetImageFromArray(np.where(bone, 200 + np.arange(48)[None, :, None] ** 2, -50))
+    grader = ScrewGrader(mask, ct)
+    entries = np.array([[12., 40., 12.], [2., 40., 11.], [12., 40., 12.]])
+    targets = np.array([[12., 24.25, 12.], [2., 12.25, 11.], [12., 10.25, 12.]])
+    options = {"side": "left", "entry_zone_mm": 3.0}
+    expected = grader.evaluate_batch(entries, targets, 4.0, 27, **options)
+    full = Mock(wraps=grader._evaluate_slice)
+    monkeypatch.setattr(grader, "_evaluate_slice", full)
+
+    with grader.cache_grades():
+        fast = grader.evaluate_batch(entries, targets, 4.0, 27, minimum_clearance_mm=0.5, **options)
+        slow = grader.evaluate_batch(entries, targets, 4.0, 27, **options)
+
+    assert [len(call.args[0]) for call in full.call_args_list] == [2, 3]
+    assert fast.breach_mm[1] > 0
+    for name, values in vars(expected).items():
+        np.testing.assert_array_equal(getattr(fast, name)[[0, 2]], values[[0, 2]])
+        np.testing.assert_array_equal(getattr(slow, name), values)

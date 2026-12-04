@@ -401,6 +401,37 @@ def test_plan_all_optimized_does_not_build_a_planner_per_pedicle(monkeypatch):
     assert built == []      # the planner lent itself to every pedicle
 
 
+def test_plan_all_optimized_reuses_mask_only_planner_on_matching_grid(monkeypatch):
+    from src.core import trajectory_optimizer
+    from src.core.auto_screw_planner import AutoScrewPlanner
+
+    ct, mask, analysis = _setup()
+    grader = ScrewGrader(mask)
+    config = PlannerConfig(mode="optimizer")
+    matching = make_planner(grader, config)
+    ct.SetOrigin((ct.GetOrigin()[0] + 1e-8, *ct.GetOrigin()[1:]))
+    mismatched = AutoScrewPlanner(ct, grader.mask_image(), grader=grader, config=config)
+    built = []
+    real = trajectory_optimizer.make_planner
+
+    def record_build(*args, **kwargs):
+        planner = real(*args, **kwargs)
+        built.append(planner)
+        return planner
+
+    monkeypatch.setattr(trajectory_optimizer, "make_planner", record_build)
+
+    reused = matching.plan_all([analysis])
+    assert built == []
+    separate = mismatched.plan_all([analysis])
+    assert len(built) == 2
+    assert all(planner is not mismatched for planner in built)
+    assert {screw.side for screw in reused} == {"left", "right"}
+    assert all("score_components" in screw.metrics for screw in reused + separate)
+    assert not matching.skipped_sides and not mismatched.skipped_sides
+    np.testing.assert_equal([vars(screw) for screw in reused], [vars(screw) for screw in separate])
+
+
 # ------------------------------------------------------------- narrow pedicles
 def _narrow_setup(**phantom_kwargs):
     """The narrow phantom plus a matching CT and its analysis."""
@@ -1732,6 +1763,7 @@ def test_single_grade_rejection_preserves_next_tier(monkeypatch, narrow, preferr
     grader = ScrewGrader(mask)
     _, _, analysis = _setup()
     analysis.vertebra.label = 26
+    analysis.vertebral_body_center = np.array([30., 30., 20.])
     analysis.upper_endplate_normal = np.array([0., 0., 1.])
     entries = np.array([[45., 58., 20.], [46., 58., 24.], [52., 58., 18.]])
     targets = entries + np.array([[-12., -30., 0.], [-12., -30., 7.], [-16., -40., 0.]])
@@ -1768,7 +1800,7 @@ def test_normal_width_retries_wider_grid_when_posterior_seed_misses():
     mask = sitk.GetImageFromArray(np.where(corridor, 27, 0).astype(np.uint8))
     mask.SetSpacing((0.5, 0.5, 0.5))
     analysis = _make_analysis(left_center=np.array([43.6, 50., 20.]),
-                              left_width=5.2, body_center=np.array([30., 25., 20.]))
+                              left_width=5.2, body_center=np.array([25., 25., 20.]))
     grader = ScrewGrader(mask)
     config = PlannerConfig(endplate_parallel=False, implant_diameters_mm=(4.0,),
                            implant_lengths_mm=(35.0,))

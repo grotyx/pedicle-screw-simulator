@@ -2019,7 +2019,8 @@ class TestNarrowPedicle:
         ct, mask = _make_thin_medial_wall_phantom(lateral_edge=41)
         analysis = _make_analysis(
             left_center=np.array([40.0, 37.0, 20.0]),
-            body_center=np.array([40.0, 18.0, 20.0]),
+            # The corridor is left of the midline but too thin for the screw.
+            body_center=np.array([38.0, 18.0, 20.0]),
             left_width=4.5,
         )
         return ct, mask, analysis
@@ -2393,7 +2394,9 @@ class TestEndplateOptionAndMetric:
         _plan_all_optimized / _screw_from_candidate are a separate code path
         from the legacy one exercised above, with their own metric wiring."""
         ct, mask = _make_bone_cylinder()
-        planner = AutoScrewPlanner(ct, mask, config=PlannerConfig(mode="optimizer"))
+        planner = AutoScrewPlanner(ct, mask, config=PlannerConfig(
+            mode="optimizer", implant_lengths_mm=(25.0, 30.0),
+        ))
         rough_normal = np.array(
             [0.0, math.sin(math.radians(-12.0)), math.cos(math.radians(-12.0))]
         )
@@ -2408,8 +2411,6 @@ class TestEndplateOptionAndMetric:
         results = planner.plan_all([analysis], endplate_context=[context])
 
         assert len(results) == 2
-        # Measured on this phantom today: left cc +9.05 / ep -0.95,
-        # right cc +9.66 / ep -0.34.
         for screw in results:
             assert "score" in screw.metrics  # proves the optimizer path built it
             assert screw.metrics["endplate_reference"] == "neighbours"
@@ -3327,3 +3328,259 @@ def test_narrow_opt_in_merges_l5_facet_zero_and_one(monkeypatch, comparison):
     assert UNCONTAINED_NARROW_WARNING in screw.warnings
     assert screw.convergence_angle == pytest.approx(10.0)
     assert screw.metrics["facet_grade"] == 1
+
+
+@pytest.mark.parametrize("mode", ["legacy", "optimizer"])
+def test_l5_opt_in_avoids_facet_fallback(mode, monkeypatch):
+    from src.core import auto_screw_planner
+    from src.core.auto_screw_planner import UNCONTAINED_NARROW_WARNING
+    from src.core.trajectory_optimizer import Candidate
+
+    bone = np.zeros((45, 65, 70), dtype=np.uint8)
+    bone[18:22, 8:55, 15:60] = 27
+    bone[15:26, 8:55, 15:36] = 27
+    bone[22, 53:55, 15:36] = 28
+    mask = sitk.GetImageFromArray(bone)
+    ct = sitk.GetImageFromArray(np.where(bone, 450, -50).astype(np.int16))
+    analysis = _make_analysis(
+        left_center=np.array([35., 40., 20.]), left_axis=np.array([0., 1., 0.]),
+        left_width=4.5, body_center=np.array([32., 20., 20.]),
+    )
+    config = PlannerConfig(
+        mode=mode, endplate_parallel=False, accepted_breach_grade="B",
+        place_uncontained_narrow=True,
+        implant_diameters_mm=(4.0,), implant_lengths_mm=(30.0,),
+    )
+
+    planner = AutoScrewPlanner(ct, mask, config=config)
+    if mode == "optimizer":
+        # The real optimizer can find a contained facet-safe trajectory on
+        # this phantom. Supply the measured facet fallback to exercise the
+        # cross-backend comparison, with real final grading and legacy search.
+        fallback_config = PlannerConfig(
+            mode="legacy", endplate_parallel=False, accepted_breach_grade="B",
+            implant_diameters_mm=(4.0,), implant_lengths_mm=(30.0,),
+        )
+        fallback, = AutoScrewPlanner(ct, mask, config=fallback_config).plan_all(
+            [analysis], sides="left"
+        )
+        assert fallback.metrics["facet_grade"] >= 2
+        candidate = Candidate(
+            fallback.entry_lps, fallback.target_lps, fallback.length_mm,
+            fallback.diameter_mm, 0.0, 1.0, 450.0, fallback.convergence_angle,
+            0.0, 1.0, facet_grade=int(fallback.metrics["facet_grade"]),
+        )
+        monkeypatch.setattr(auto_screw_planner, "optimize_screw", lambda *a, **k: [candidate])
+
+    screw, = planner.plan_all([analysis], sides="left")
+
+    assert screw.metrics["facet_grade"] <= 1
+    assert (screw.gertzbein_grade, screw.breach_mm) == ("B", 1.0)
+    assert screw.metrics["medial_breach_mm"] == screw.metrics["lateral_breach_mm"] == 0.0
+    assert screw.convergence_angle >= 0.0
+    assert UNCONTAINED_NARROW_WARNING in screw.warnings
+
+
+@pytest.mark.parametrize("mode", ["legacy", "optimizer"])
+def test_l5_retries_earlier_coronal_geometry_after_primary_failure(mode):
+    ct, mask = _make_bone_cylinder()
+    earlier = _make_analysis()
+    analysis = _make_analysis(left_center=np.array([100., 37., 20.]))
+    analysis.earlier_l5_coronal = earlier
+    config = PlannerConfig(mode=mode)
+    planner = AutoScrewPlanner(ct, mask, config=config)
+
+    expected, = planner.plan_all([earlier], sides="left")
+    recovered, = planner.plan_all([analysis], sides="left")
+
+    np.testing.assert_array_equal(recovered.entry_lps, expected.entry_lps)
+    np.testing.assert_array_equal(recovered.target_lps, expected.target_lps)
+    assert recovered.gertzbein_grade == "A"
+    assert recovered.metrics["medial_breach_mm"] == 0.0
+    assert not planner.skipped_sides
+    assert any("Earlier L5 coronal geometry" in note for note in recovered.warnings)
+
+
+@pytest.mark.parametrize("mode", ["legacy", "optimizer"])
+@pytest.mark.parametrize("label", [27, 28, 32], ids=["L5", "L4", "T12"])
+def test_thin_coronal_pedicles_plan_both_sides(label, mode):
+    from src.core.pedicle_analyzer import PedicleAnalyzer
+
+    bone = np.zeros((50, 70, 80), dtype=np.uint8)
+    bone[12:39, 8:37, 18:62] = label
+    bone[23:28, 34:55, 24:34] = label
+    bone[23:28, 34:55, 46:56] = label
+    mask = _make_image(bone)
+    ct = _make_image(np.where(bone, 450, -50).astype(np.int16))
+    analysis, = PedicleAnalyzer(mask).analyze_all([label])
+    assert analysis.success
+    assert analysis.left_pedicle_height == analysis.right_pedicle_height == 5.0
+    planner = AutoScrewPlanner(ct, mask, config=PlannerConfig(mode=mode))
+
+    screws = planner.plan_all([analysis])
+
+    assert {screw.side for screw in screws} == {"left", "right"}
+    assert all(screw.gertzbein_grade == "A" and screw.diameter_mm == 4.0 for screw in screws)
+    assert not planner.skipped_sides
+
+
+@pytest.mark.parametrize("mode", ["legacy", "optimizer"])
+def test_s1_uses_shorter_length_when_preferred_tip_crosses_midline(mode, monkeypatch):
+    from src.core import trajectory_optimizer
+
+    bone = np.zeros((40, 65, 70), dtype=np.uint8)
+    bone[8:32, 8:55, 12:52] = 26
+    mask = _make_image(bone)
+    ct = _make_image(np.where(bone, 450, -50).astype(np.int16))
+    analysis = _make_analysis(label=26, name="S1")
+    planner = AutoScrewPlanner(ct, mask, config=PlannerConfig(
+        mode=mode, endplate_parallel=False, implant_diameters_mm=(4.0,),
+        implant_lengths_mm=(20.0, 30.0),
+    ))
+    head = np.array([22., 53., 20.])
+    angle = np.radians(20.0)
+    direction = np.array([np.sin(angle), -np.cos(angle), 0.])
+    shorter = head + 20.0 * direction
+    longer = head + 30.0 * direction
+    assert shorter[0] < analysis.vertebral_body_center[0] < longer[0]
+
+    if mode == "legacy":
+        # The initial target is ipsilateral. Real seating extends this ray.
+        monkeypatch.setattr(planner, "_legacy_entry_targets", lambda *a: iter([(head, shorter, 0.)]))
+    else:
+        monkeypatch.setattr(
+            trajectory_optimizer, "generate_candidates",
+            lambda *a, **k: (np.array([head, head]), np.array([longer, shorter]), np.array([30., 20.])),
+        )
+        monkeypatch.setattr(planner, "_legacy_fallback", Mock(side_effect=AssertionError))
+
+    screw, = planner.plan_all([analysis], sides="right")
+
+    assert screw.gertzbein_grade == "A"
+    assert screw.length_mm == pytest.approx(20.0)
+    assert screw.entry_lps[0] < analysis.vertebral_body_center[0]
+    assert screw.target_lps[0] < analysis.vertebral_body_center[0]
+    assert not planner.skipped_sides
+
+
+@pytest.mark.parametrize("mode", ["legacy", "optimizer"])
+def test_midline_entry_skips_side_when_search_has_no_alternative(mode, monkeypatch):
+    from src.core import trajectory_optimizer
+
+    bone = np.zeros((40, 65, 70), dtype=np.uint8)
+    bone[8:32, 8:55, 12:52] = 28
+    mask = _make_image(bone)
+    ct = _make_image(np.where(bone, 450, -50).astype(np.int16))
+    analysis = _make_analysis(label=28, name="L4")
+    planner = AutoScrewPlanner(ct, mask, config=PlannerConfig(
+        mode=mode, endplate_parallel=False, implant_diameters_mm=(4.0,),
+        implant_lengths_mm=(30.0,),
+    ))
+    head = np.array([analysis.vertebral_body_center[0], 53., 20.])
+    tip = head - np.array([0., 30., 0.])
+    targets = [(head, tip, 0.)] if mode == "legacy" else []
+    monkeypatch.setattr(planner, "_legacy_entry_targets", lambda *a: iter(targets))
+    monkeypatch.setattr(
+        trajectory_optimizer, "generate_candidates",
+        lambda *a, **k: (head[None, :], tip[None, :], np.array([30.])),
+    )
+
+    assert planner.plan_all([analysis], sides="left") == []
+    assert planner.skipped_sides == [("L4", "left", trajectory_optimizer.NO_IPSILATERAL_TRAJECTORY)]
+
+
+@pytest.mark.parametrize("mode", ["legacy", "optimizer"])
+def test_thin_corridor_preserves_contained_diameter_skip_reason(mode):
+    bone = np.zeros((44, 60, 70), dtype=np.uint8)
+    bone[10:34, 6:34, 15:55] = 28
+    bone[20:24, 34:46, 48:52] = 28
+    mask = _make_image(bone)
+    ct = _make_image(np.where(bone, 450, -50).astype(np.int16))
+    analysis = _make_analysis(
+        label=28, name="L4", left_center=np.array([50., 40., 22.]),
+        left_width=10.0, body_center=np.array([35., 20., 22.]),
+    )
+    planner = AutoScrewPlanner(ct, mask, config=PlannerConfig(mode=mode))
+
+    assert planner.plan_all([analysis], sides="left") == []
+    assert planner.skipped_sides == [("L4", "left", "no contained left screw diameter in the catalogue")]
+
+
+@pytest.mark.parametrize("mode", ["legacy", "optimizer"])
+def test_crossing_ray_with_body_breach_preserves_skip_reason(mode, monkeypatch):
+    from src.core import trajectory_optimizer
+    from src.core.screw_grading import ENTRY_ZONE_MM
+
+    bone = np.zeros((40, 65, 70), dtype=np.uint8)
+    bone[8:32, 8:55, 12:52] = 28
+    bone[:, 35:40, :] = 0
+    mask = _make_image(bone)
+    ct = _make_image(np.where(bone, 450, -50).astype(np.int16))
+    analysis = _make_analysis(label=28, name="L4", left_width=4.5)
+    head = np.array([36., 53., 20.])
+    angle = np.radians(20.0)
+    tip = head + 30.0 * np.array([-np.sin(angle), -np.cos(angle), 0.])
+    config = PlannerConfig(
+        mode=mode, endplate_parallel=False, implant_diameters_mm=(4.0,),
+        implant_lengths_mm=(30.0,),
+    )
+    planner = AutoScrewPlanner(ct, mask, config=config)
+    assert head[0] > analysis.vertebral_body_center[0] > tip[0]
+    for point in (head, tip):
+        assert mask[mask.TransformPhysicalPointToIndex(point)] == 28
+    grade = planner._grader.grade(head, tip, 4.0, 28, side="left", entry_zone_mm=ENTRY_ZONE_MM)
+    assert grade.breach_mm == pytest.approx(3.0)
+
+    if mode == "legacy":
+        monkeypatch.setattr(planner, "_legacy_entry_targets", lambda *a: iter([(head, tip, 0.)]))
+        monkeypatch.setattr(planner, "_seat_head_and_extend", lambda *a: (head, tip))
+        monkeypatch.setattr(planner, "_seating_options", lambda *a: iter(()))
+        reason = "no contained left screw diameter in the catalogue"
+    else:
+        monkeypatch.setattr(planner, "_legacy_entry_targets", lambda *a: iter(()))
+        monkeypatch.setattr(
+            trajectory_optimizer, "generate_candidates",
+            lambda *a, **k: (head[None, :], tip[None, :], np.array([30.])),
+        )
+        reason = "no left target point in the vertebral body"
+
+    assert planner.plan_all([analysis], sides="left") == []
+    assert planner.skipped_sides == [("L4", "left", reason)]
+
+
+@pytest.mark.parametrize("single_grade_passes", [False, True])
+def test_optimizer_checks_single_grade_before_report_of_crossing(monkeypatch, single_grade_passes):
+    from src.core import trajectory_optimizer
+
+    bone = np.zeros((40, 65, 70), dtype=np.uint8)
+    bone[8:32, 8:55, 12:52] = 28
+    mask = _make_image(bone)
+    ct = _make_image(np.where(bone, 450, -50).astype(np.int16))
+    analysis = _make_analysis(label=28, name="L4")
+    config = PlannerConfig(
+        mode="optimizer", endplate_parallel=False, implant_diameters_mm=(4.0,),
+        implant_lengths_mm=(30.0,),
+    )
+    planner = AutoScrewPlanner(ct, mask, config=config)
+    head = np.array([analysis.vertebral_body_center[0], 53., 20.])
+    tip = head - np.array([0., 30., 0.])
+    monkeypatch.setattr(
+        trajectory_optimizer, "generate_candidates",
+        lambda *a, **k: (head[None, :], tip[None, :], np.array([30.])),
+    )
+    if not single_grade_passes:
+        monkeypatch.setattr(
+            planner._grader, "grade",
+            Mock(return_value=GradeResult("C", 3.0, 0.0, 28, 450.0, 450.0)),
+        )
+    rejections = set()
+
+    assert trajectory_optimizer.optimize_screw(
+        planner._grader, analysis, "left", config, rejections=rejections,
+    ) == []
+    assert (trajectory_optimizer.NO_IPSILATERAL_TRAJECTORY in rejections) == single_grade_passes
+
+    reason = "no contained left screw diameter in the catalogue"
+    monkeypatch.setattr(planner, "_legacy_fallback", Mock(return_value=(None, reason)))
+    assert planner.plan_all([analysis], sides="left") == []
+    assert planner.skipped_sides == [("L4", "left", reason)]

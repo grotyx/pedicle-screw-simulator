@@ -147,6 +147,8 @@ class PedicleAnalysisResult:
     # Previous width estimate, used only to re-check a failed planning threshold.
     legacy_pedicle_widths: Dict[str, float] = field(default_factory=dict)
     warnings: List[str] = field(default_factory=list)
+    # Earlier L5 coronal measurements for a traditional planning retry.
+    earlier_l5_coronal: Optional[PedicleAnalysisResult] = None
 
 
 def aiming_endplate_normal(analysis: Any) -> Optional[np.ndarray]:

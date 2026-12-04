@@ -82,6 +82,7 @@ def endplate_band_relaxed_warning(tolerance_deg: float) -> str:
 FACET_FALLBACK_KEEP = True
 LUMBOSACRAL_LABELS = frozenset(range(26, 32))
 NO_CONVERGING_TRAJECTORY = "no converging trajectory found"
+NO_IPSILATERAL_TRAJECTORY = "no eligible trajectory keeps both entry and tip on the requested side"
 _LEVEL_CONVERGENCE_WINDOWS = {26: (20.0, 40.0), 27: (15.0, 35.0)}
 
 
@@ -1253,6 +1254,7 @@ def optimize_screw(
     checks in :func:`score_candidates`.
     """
     center, _axis, width = _side_data(analysis, side)
+    body_center = analysis.vertebral_body_center
     if center is None or not analysis.success:
         return []
 
@@ -1268,6 +1270,7 @@ def optimize_screw(
     relaxed = []
     facet_fallback: List[Candidate] = []
     diverging_batches = []
+    crossing_batches = []
     # Track viable alternatives at each diameter so the warning can name the
     # constraint that actually changed the selected size.
     safe_outside_diameters: set[float] = set()
@@ -1372,11 +1375,18 @@ def optimize_screw(
         return []
 
     def score_batch(diameter, entries, targets, lengths, directions, batch_rejections, ray_directions=None):
+        prefilter = {"minimum_clearance_mm": config.wall_clearance_mm} if (
+            label == 27 and config.accepted_breach_grade == "A"
+        ) else {}
         tip_batch = grader.evaluate_batch(
-            targets - directions * TIP_SEGMENT_MM, targets, diameter, label
+            targets - directions * TIP_SEGMENT_MM, targets, diameter, label, **prefilter,
         )
+        if prefilter and not (
+            (tip_batch.breach_mm <= 0.0) & (tip_batch.min_wall_mm >= config.wall_clearance_mm)
+        ).any():
+            return []
         batch = grader.evaluate_batch(
-            entries, targets, diameter, label, side=side, entry_zone_mm=ENTRY_ZONE_MM,
+            entries, targets, diameter, label, side=side, entry_zone_mm=ENTRY_ZONE_MM, **prefilter,
         )
         return score_candidates(
             batch, entries, targets, lengths, diameter, analysis, side, config, weights,
@@ -1411,6 +1421,22 @@ def optimize_screw(
             & (convergence >= config.min_convergence_deg - 1e-6)
             & (convergence <= config.max_convergence_deg + 1e-6)
         )
+        # A candidate-only search can run without a body measurement.
+        # The planner requires that measurement before placing a screw.
+        if body_center is not None:
+            side_sign = 1.0 if side == "left" else -1.0
+            ipsilateral = (
+                (side_sign * (entries[:, 0] - body_center[0]) > 0.0)
+                & (side_sign * (targets[:, 0] - body_center[0]) > 0.0)
+            )
+            if rejections is not None and NO_IPSILATERAL_TRAJECTORY not in rejections:
+                crossing = nondiverging & within_angles & ~ipsilateral
+                if crossing.any():
+                    crossing_batches.append((
+                        diameter, entries[crossing], targets[crossing], lengths[crossing],
+                        directions[crossing],
+                    ))
+            within_angles &= ipsilateral
         keep = nondiverging & within_angles
         if rejections is not None:
             diverging = within_angles & ~nondiverging
@@ -1512,12 +1538,19 @@ def optimize_screw(
         return finish(relaxed, relax=True)
     if facet_fallback:
         return finish(facet_fallback, relax=priority(facet_fallback[0])[1])
-    # Grade prefiltered diverging rays only to explain a failed search.
+    # Grade prefiltered rays only to explain a failed search.
     if rejections is not None:
         for batch in diverging_batches:
             if NO_CONVERGING_TRAJECTORY in rejections:
                 break
             score_batch(*batch, rejections)
+        for batch in crossing_batches:
+            if any(
+                validate(candidate) for candidate in score_batch(*batch, None)
+                if candidate.facet_grade < 2 or FACET_FALLBACK_KEEP
+            ):
+                rejections.add(NO_IPSILATERAL_TRAJECTORY)
+                break
     return []
 
 
