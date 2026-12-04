@@ -2880,7 +2880,13 @@ def test_legacy_finds_facet_safe_alternate_ray_in_l4_phantom():
     assert screw is not None
     assert screw.metrics["facet_grade"] <= 1
     assert screw.gertzbein_grade == "A"
-    assert screw.convergence_angle != pytest.approx(planner._compute_convergence_angle(entry, target, "left"))
+    # The phantom's target candidates tie exactly, so the reference angle can
+    # differ by platform; compare the whole ray instead.
+    assert not (
+        np.allclose(screw.entry_lps, head)
+        and np.allclose(screw.target_lps, tip)
+        and screw.diameter_mm == pytest.approx(6.0)
+    )
 
 
 def test_s1_legacy_finds_a_converging_ray_when_original_search_prefers_divergence():
