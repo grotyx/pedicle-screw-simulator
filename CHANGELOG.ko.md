@@ -13,6 +13,8 @@ Pedicle Screw Simulator의 주요 변경 사항을 기록합니다.
 
 ## [Unreleased]
 
+## [0.2.9] - 2026-12-04
+
 ### 변경
 
 - 전통적 스크류 계획은 상위 척추 후관절 0–1등급을 먼저 탐색합니다.
@@ -749,7 +751,8 @@ anterior margin까지 늘리며, 등급은 head가 아니라 축이 뼈에 들�
 - JSON 계획 저장·불러오기, CSV·STL 내보내기.
 - 세 가지 UI 테마.
 
-[Unreleased]: https://github.com/grotyx/pedicle-screw-simulator/compare/v0.2.8...HEAD
+[Unreleased]: https://github.com/grotyx/pedicle-screw-simulator/compare/v0.2.9...HEAD
+[0.2.9]: https://github.com/grotyx/pedicle-screw-simulator/compare/v0.2.8...v0.2.9
 [0.2.8]: https://github.com/grotyx/pedicle-screw-simulator/compare/v0.2.7...v0.2.8
 [0.2.7]: https://github.com/grotyx/pedicle-screw-simulator/compare/v0.2.6...v0.2.7
 [0.2.6]: https://github.com/grotyx/pedicle-screw-simulator/compare/v0.2.5...v0.2.6
