@@ -51,10 +51,13 @@ from .screw_geometry import (
     convergence_angle_deg,
     craniocaudal_angle_deg,
     endplate_angle_deg,
+    endplate_slope_deg,
     high_convergence_threshold_deg,
 )
 from .screw_grading import ENTRY_ZONE_MM, ScrewGrader, resample_mask_to_ct
 from .trajectory_optimizer import (
+    ENDPLATE_BAND_RELAXED_PREFIX,
+    ROD_TOLERANCE_MM,
     Candidate,
     RunProgress,
     candidate_selection_key,
@@ -68,6 +71,7 @@ from .trajectory_optimizer import (
     nonnegative_convergence_window,
     optimize_construct,
     optimize_screw,
+    s1_rod_entry_seeds,
 )
 from .vertebra import PedicleAnalysisResult, Vertebra, aiming_endplate_normal
 
@@ -78,6 +82,8 @@ LEGACY_WIDTH_RECHECK_WARNING = "Prior pedicle width judgement used for planning 
 EARLIER_L5_CORONAL_WARNING = "Earlier L5 coronal geometry used for planning — verify on CT"
 
 _SACRUM_LABEL = 25
+S1_ROD_MIN_IMPROVEMENT_MM = 2.0
+S1_ROD_WARNING_OFFSET_MM = 10.0
 
 #: Warning attached to a screw the optimiser could not solve.
 OPTIMIZER_FALLBACK_WARNING = (
@@ -432,7 +438,7 @@ class AutoScrewPlanner:
         if preferred_plan is not None:
             return preferred_plan, None
 
-        relaxed_window = nonnegative_convergence_window(self.config)
+        relaxed_window = nonnegative_convergence_window(self.config, label)
         stages = (False, True) if can_sweep and relaxed_window != window else (False,)
         relaxed_plan = None
         for sizing in sizings:
@@ -641,6 +647,7 @@ class AutoScrewPlanner:
             facet = int(planned.metrics["facet_grade"])
             return facet if facet >= 2 else 0, *self._planned_safety_key(planned, label, level_window)
 
+        _, maximum = nonnegative_convergence_window(self.config, label)
         for diameter in diameters:
             for head, tip, shift in self._legacy_entry_targets(
                 entry, oriented_axis, pedicle_center, body_center, label, side, diameter,
@@ -658,6 +665,8 @@ class AutoScrewPlanner:
                     head, tip, diameter, label, side, length_target, body_center[0],
                 ):
                     angle = self._compute_convergence_angle(seated_head, seated_tip, side)
+                    if label == 26 and angle > maximum + 1e-6:
+                        continue
                     if convergence_window is not None and not convergence_in_window(
                         angle, convergence_window
                     ):
@@ -1455,6 +1464,14 @@ class AutoScrewPlanner:
                 if reporter.cancelled:
                     break
 
+            s1 = next((a for a in analyses if a.vertebra.label == 26), None)
+            if s1 is not None:
+                self._align_s1_entries(
+                    results, lambda screw, entry_x: None if reporter.cancelled else self._aligned_s1_candidate(
+                        screw, entry_x, (s1, s1, []),
+                    ),
+                )
+
         self.last_run_cancelled = reporter.cancelled
         return results
 
@@ -1532,6 +1549,7 @@ class AutoScrewPlanner:
         )
 
         results: List[PlannedScrew] = []
+        sacral_pools = {}
         for analysis, side in visited:
             key = keys.get((analysis.vertebra.label, side))
             candidate = chosen.get(key) if key is not None else None
@@ -1556,6 +1574,8 @@ class AutoScrewPlanner:
                     planned = recovered
             if planned is not None:
                 results.append(planned)
+                if analysis.vertebra.label == 26:
+                    sacral_pools[side] = (analysis, sizing, per_screw.get(key, []))
             else:
                 rejections = rejections_by_side.get((analysis.vertebra.label, side), set())
                 if trajectory_optimizer.NO_CONVERGING_TRAJECTORY in rejections and "facet" not in (
@@ -1569,8 +1589,134 @@ class AutoScrewPlanner:
                     reason = trajectory_optimizer.NO_IPSILATERAL_TRAJECTORY
                 self._record_skip(analysis.vertebra.name, side, reason)
 
+        self._align_s1_entries(
+            results, lambda screw, entry_x: None if reporter.cancelled else self._aligned_s1_candidate(
+                screw, entry_x, sacral_pools.get(screw.side),
+            ),
+        )
         self._stamp_construct_alignment(results)
         return results
+
+    def _s1_rod_priority(self, screw: PlannedScrew) -> Tuple:
+        window = level_convergence_window(26, self.config)
+        return int(screw.metrics["facet_grade"]), *self._planned_safety_key(screw, 26, window)
+
+    def _align_s1_entries(
+        self, screws: List[PlannedScrew],
+        find_aligned: Callable[[PlannedScrew, float], Optional[PlannedScrew]],
+    ) -> None:
+        l5_x = {s.side: float(s.entry_lps[0]) for s in screws if s.vertebra_name == "L5"}
+        for index, screw in enumerate(screws):
+            if screw.vertebra_name != "S1" or screw.side not in l5_x:
+                continue
+            entry_x = l5_x[screw.side]
+            offset = abs(screw.entry_lps[0] - entry_x)
+            if offset <= ROD_TOLERANCE_MM:
+                continue
+
+            try:
+                aligned = find_aligned(screw, entry_x)
+            except Exception:
+                logger.warning("S1 rod alignment search failed on the %s side", screw.side)
+                aligned = None
+            if aligned is not None:
+                screws[index] = aligned
+                screw = aligned
+                offset = abs(screw.entry_lps[0] - entry_x)
+            if offset > S1_ROD_WARNING_OFFSET_MM:
+                screw.warnings.append(f"Rod line to L5 deviates laterally by {offset:.1f} mm")
+
+    def _aligned_s1_candidate(
+        self, screw: PlannedScrew, entry_x: float,
+        pool: Optional[Tuple[PedicleAnalysisResult, PedicleAnalysisResult, List[Candidate]]],
+    ) -> Optional[PlannedScrew]:
+        if pool is None:
+            return None
+        analysis, sizing, candidates = pool
+        # Legacy planning records when it used the reproducible prior width analysis.
+        if sizing is analysis and LEGACY_WIDTH_RECHECK_WARNING in screw.warnings:
+            sizing = self._legacy_width_analysis(analysis, screw.side) or analysis
+        window = level_convergence_window(26, self.config)
+        facet, grade, breach, distance, diameter = self._s1_rod_priority(screw)
+        max_offset = abs(screw.entry_lps[0] - entry_x) - S1_ROD_MIN_IMPROVEMENT_MM
+        band_limit = self.config.endplate_tolerance_deg + 1e-9
+        use_endplate_band = (
+            self.config.endplate_parallel and endplate_slope_deg(aiming_endplate_normal(analysis)) is not None
+        )
+        original_angle = screw.metrics.get("endplate_angle_deg")
+        preserve_band = self.config.endplate_parallel and (
+            abs(original_angle) <= band_limit if original_angle is not None
+            else not any(w.startswith(ENDPLATE_BAND_RELAXED_PREFIX) for w in screw.warnings)
+        )
+
+        def matches_priority(other_facet, other_grade, other_breach, other_distance, other_diameter):
+            # Vectorized and scalar angle calculations can differ at float precision.
+            return (
+                (other_facet, other_grade, other_breach, other_diameter) == (facet, grade, breach, diameter)
+                and math.isclose(other_distance, distance, rel_tol=0.0, abs_tol=1e-9)
+            )
+
+        def geometry_matches(candidate: Candidate) -> bool:
+            return (
+                abs(candidate.entry[0] - entry_x) <= max_offset + 1e-9
+                and candidate.length >= screw.length_mm - 1e-9
+                and (not preserve_band or candidate.endplate_deviation_deg <= band_limit)
+                and math.isclose(
+                    convergence_window_distance_deg(26, candidate.convergence_deg, window),
+                    distance, rel_tol=0.0, abs_tol=1e-9,
+                )
+            )
+
+        seeds = s1_rod_entry_seeds(self._grader, analysis, screw.side, entry_x)
+        if len(seeds):
+            targeted = optimize_screw(
+                self._grader, sizing, screw.side, self.config, self.config.weights,
+                planner=self, narrow=self._is_narrow_side(sizing, screw.side),
+                surface_entries=seeds, fixed_diameter_mm=screw.diameter_mm,
+                fixed_facet_grade=facet, surface_candidate_filter=geometry_matches,
+            )
+            candidates = [*candidates, *targeted]
+
+        matching = [
+            candidate for candidate in candidates if geometry_matches(candidate) and matches_priority(
+                candidate.facet_grade, *candidate_selection_key(candidate, 26, window)[:-1]
+            )
+        ]
+        for candidate in sorted(matching, key=lambda c: (
+            use_endplate_band and c.endplate_deviation_deg > band_limit,
+            abs(c.entry[0] - entry_x),
+            -c.score,
+        )):
+            aligned, _ = self._screw_from_candidate(analysis, screw.side, candidate, sizing=sizing)
+            if aligned is None or not matches_priority(*self._s1_rod_priority(aligned)):
+                continue
+            if (abs(aligned.entry_lps[0] - entry_x) > max_offset + 1e-9
+                    or aligned.length_mm < screw.length_mm - 1e-9):
+                continue
+            if preserve_band and (
+                abs(aligned.metrics.get("endplate_angle_deg", 0.0)) > band_limit
+                or any(w.startswith(ENDPLATE_BAND_RELAXED_PREFIX) for w in aligned.warnings)
+            ):
+                continue
+            if use_endplate_band:
+                deviation = candidate.endplate_deviation_deg
+                aligned.warnings[:] = [
+                    w for w in aligned.warnings if not w.startswith(ENDPLATE_BAND_RELAXED_PREFIX)
+                ]
+                if deviation > band_limit:
+                    aligned.warnings.append(
+                        f"{ENDPLATE_BAND_RELAXED_PREFIX}: deviation {deviation:g}° exceeds the "
+                        f"±{self.config.endplate_tolerance_deg:g}° tolerance"
+                    )
+            for warning in screw.warnings:
+                sizing_warning = warning.startswith("Diameter reduced ") or warning == LEGACY_WIDTH_RECHECK_WARNING
+                if sizing_warning and warning not in aligned.warnings:
+                    aligned.warnings.append(warning)
+            if self.config.mode == "legacy":
+                aligned.metrics.pop("score")
+                aligned.metrics.pop("score_components")
+            return aligned
+        return None
 
     def _optimize_side(
         self, analysis: PedicleAnalysisResult, side: str, rejections: set[str],
@@ -1907,8 +2053,9 @@ class AutoScrewPlanner:
             upper_endplate_normal,
         )
         anchor_x = body_center[0] + side_sign * np.asarray(self.TARGET_LATERAL_OFFSETS)
+        relaxed_window = nonnegative_convergence_window(self.config, vertebra_label)
         if body_centered:
-            minimum, maximum = convergence_window or nonnegative_convergence_window(self.config)
+            minimum, maximum = convergence_window or relaxed_window
             if minimum > maximum or entry[1] <= body_center[1]:
                 return []
             angles = np.minimum(np.arange(minimum, maximum + 2.5, 2.5), maximum)
@@ -1938,7 +2085,7 @@ class AutoScrewPlanner:
             )
             if not (
                 self.config.min_convergence_deg - 1e-6
-                <= convergence <= self.MAX_CONVERGENCE_ANGLE + 1e-6
+                <= convergence <= relaxed_window[1] + 1e-6
             ):
                 # Reject over-converging and laterally diverging candidates.
                 continue

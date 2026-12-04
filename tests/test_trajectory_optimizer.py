@@ -1412,9 +1412,9 @@ def test_l5_length_tie_chooses_shorter_catalogue_size():
 
 
 @pytest.mark.parametrize(("label", "maximum", "angles", "expected"), [
-    (26, 45.0, [-3.7, 19.9, 20.0, 35.0, 40.0, 40.1], [20.0, 35.0, 40.0]),
+    (26, 45.0, [-3.7, 19.9, 20.0, 35.0, 35.1, 40.0], [20.0, 35.0]),
     (27, 35.0, [-3.7, 14.9, 15.0, 35.0, 35.1], [15.0, 35.0]),
-    (26, 35.0, [-3.7, 19.9], [19.9]),
+    (26, 45.0, [-3.7, 19.9, 35.1], [19.9]),
     (27, 10.0, [-3.7, 10.0, 15.0], [10.0]),
     (28, 45.0, [-3.7, 10.0, 45.0], [10.0, 45.0]),
     (32, 45.0, [-3.7, 10.0, 45.0], [-3.7, 10.0, 45.0]),
@@ -1970,3 +1970,15 @@ def test_side_grade_cache_preserves_plans_and_reduces_grading_work(
     assert cached == uncached
     assert 0 < cached_rows < uncached_rows
     assert 0 < cached_singles < uncached_singles
+
+
+def test_s1_windows_cap_configured_maximum_above_35_degrees():
+    from src.core.trajectory_optimizer import (
+        level_convergence_window,
+        nonnegative_convergence_window,
+    )
+
+    config = PlannerConfig(min_convergence_deg=-5.0, max_convergence_deg=45.0)
+    assert level_convergence_window(26, config) == (20.0, 35.0)
+    assert nonnegative_convergence_window(config, label=26) == (0.0, 35.0)
+    assert nonnegative_convergence_window(config, label=27) == (0.0, 45.0)

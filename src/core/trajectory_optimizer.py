@@ -27,7 +27,7 @@ from scipy import ndimage as ndi
 
 from .breach_classification import facet_violation_grades_batch
 from .planner_config import PlannerConfig
-from .screw_geometry import endplate_slope_deg
+from .screw_geometry import S1_PREFERRED_CONVERGENCE_DEG, endplate_slope_deg
 from .screw_grading import ENTRY_ZONE_MM, BatchResult, GradeResult, ScrewGrader
 from .vertebra import PedicleAnalysisResult, aiming_endplate_normal
 
@@ -65,13 +65,12 @@ MAX_ENDPLATE_RECENTRE_DEG = 20.0
 #: :data:`MAX_ENDPLATE_RECENTRE_DEG` clamps the endplate one.
 MAX_CONVERGENCE_RECENTRE_DEG = 60.0
 
-#: Prefix of the note left on every candidate when the endplate band had to be
-#: dropped.  Callers match on the prefix; the text carries the tolerance.
+#: Shared prefix for warnings about relaxing the endplate band.
 ENDPLATE_BAND_RELAXED_PREFIX = "Endplate band relaxed"
 
 
 def endplate_band_relaxed_warning(tolerance_deg: float) -> str:
-    """The single wording for a dropped endplate band."""
+    """Report that the initial search found no candidate within the band."""
     return (
         f"{ENDPLATE_BAND_RELAXED_PREFIX}: no trajectory within "
         f"±{tolerance_deg:g}° of the upper endplate"
@@ -83,7 +82,7 @@ FACET_FALLBACK_KEEP = True
 LUMBOSACRAL_LABELS = frozenset(range(26, 32))
 NO_CONVERGING_TRAJECTORY = "no converging trajectory found"
 NO_IPSILATERAL_TRAJECTORY = "no eligible trajectory keeps both entry and tip on the requested side"
-_LEVEL_CONVERGENCE_WINDOWS = {26: (20.0, 40.0), 27: (15.0, 35.0)}
+_LEVEL_CONVERGENCE_WINDOWS = {26: S1_PREFERRED_CONVERGENCE_DEG, 27: (15.0, 35.0)}
 
 
 def level_convergence_window(label: int, config: PlannerConfig) -> Optional[Tuple[float, float]]:
@@ -95,9 +94,12 @@ def level_convergence_window(label: int, config: PlannerConfig) -> Optional[Tupl
     return max(minimum, config.min_convergence_deg), min(maximum, config.max_convergence_deg)
 
 
-def nonnegative_convergence_window(config: PlannerConfig) -> Tuple[float, float]:
+def nonnegative_convergence_window(config: PlannerConfig, label: int = 0) -> Tuple[float, float]:
     """Configured bounds for the relaxed traditional lumbosacral sweep."""
-    return max(0.0, config.min_convergence_deg), config.max_convergence_deg
+    maximum = config.max_convergence_deg
+    if label == 26:
+        maximum = min(maximum, S1_PREFERRED_CONVERGENCE_DEG[1])
+    return max(0.0, config.min_convergence_deg), maximum
 
 
 def convergence_in_window(angle, window: Tuple[float, float]):
@@ -676,6 +678,28 @@ def length_target_key(length: float, desired: float) -> Tuple[float, float]:
 
 
 # ------------------------------------------------------------------ generation
+def s1_rod_entry_seeds(
+    grader: ScrewGrader, analysis: PedicleAnalysisResult, side: str, entry_x: float,
+) -> np.ndarray:
+    """Sample the posterior S1 cortex at L5's mediolateral coordinate."""
+    body = analysis.vertebral_body_center
+    low, high = analysis.vertebra.bounding_box
+    side_sign = 1.0 if side == "left" else -1.0
+    if body is None or side_sign * (entry_x - body[0]) <= 0.0 or not low[0] <= entry_x <= high[0]:
+        return np.empty((0, 3))
+
+    step = min(_ANCHOR_STEP_MM, 0.5 * min(grader.mask_image().GetSpacing()))
+    # Sample from posterior to anterior and keep the first bone point at each height.
+    y = np.arange(high[1] + step, low[1] - step, -step)
+    z = np.arange(low[2], high[2] + step, 2.0)
+    zz, yy = np.meshgrid(z, y, indexing="ij")
+    grid = np.stack((np.full_like(yy, entry_x), yy, zz), axis=-1)
+    outside, _ = grader.distances_at_points(grid.reshape(-1, 3), 26)
+    inside = outside.reshape(yy.shape) <= 0.0
+    rows = np.flatnonzero(inside.any(axis=1))
+    return grid[rows, inside[rows].argmax(axis=1)]
+
+
 def generate_candidates(
     grader: ScrewGrader,
     analysis: PedicleAnalysisResult,
@@ -690,6 +714,7 @@ def generate_candidates(
     diagnostics: Optional[Dict[str, np.ndarray]] = None,
     body_centered: bool = False,
     body_convergence_window: Optional[Tuple[float, float]] = None,
+    surface_entries: Optional[np.ndarray] = None,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Enumerate straight trajectories for one pedicle.
 
@@ -720,8 +745,12 @@ def generate_candidates(
     the axis's own convergence (clamped to
     :data:`MAX_CONVERGENCE_RECENTRE_DEG`) to make the two agree.  On an axis
     that is already anteroposterior the shift is zero and the grid is unchanged.
+
+    With ``surface_entries``, the supplied cortex seeds replace the tangential
+    grid for this sweep. Each seed still seats along its own trajectory.
     """
     empty = (np.zeros((0, 3)), np.zeros((0, 3)), np.zeros(0))
+    label = int(analysis.vertebra.label)
     center, axis, width = _side_data(analysis, side)
     if center is None or axis is None:
         return empty
@@ -782,12 +811,13 @@ def generate_candidates(
     )
     medial_sign = -1.0 if side == "left" else 1.0
 
+    _, maximum = nonnegative_convergence_window(config, label)
     directions = np.array(
         [
             _unit(_rotate(_rotate(base, z_axis, medial_sign * conv), craniocaudal_axis, cc))
             for conv in np.arange(
                 convergence_center + config.min_convergence_deg,
-                convergence_center + config.max_convergence_deg + 1e-9,
+                convergence_center + maximum + 1e-9,
                 convergence_step_deg,
             )
             for cc in np.arange(
@@ -801,11 +831,10 @@ def generate_candidates(
         return empty
 
     offsets = np.atleast_1d(np.asarray(entry_grid_mm, dtype=np.float64))
-    label = int(analysis.vertebra.label)
     if body_centered:
         window = (
             body_convergence_window or level_convergence_window(label, config)
-            or nonnegative_convergence_window(config)
+            or nonnegative_convergence_window(config, label)
         )
         minimum, maximum = window
         if analysis.vertebral_body_center is None or minimum > maximum:
@@ -828,44 +857,50 @@ def generate_candidates(
                 craniocaudal_step_deg,
             ))
         ])
-    radius = (
-        float(corridor_radius_mm)
-        if corridor_radius_mm is not None
-        else _corridor_radius(width, config)
-    )
+    if surface_entries is not None:
+        if not len(surface_entries):
+            return empty
+        entries = np.repeat(surface_entries, len(directions), axis=0)
+        entry_directions = np.tile(directions, (len(surface_entries), 1))
+    else:
+        radius = (
+            float(corridor_radius_mm)
+            if corridor_radius_mm is not None
+            else _corridor_radius(width, config)
+        )
 
-    planner = planner if planner is not None else make_planner(grader, config)
-    surface = planner._find_entry_point(center, posterior_axis, label)
-    surface_reach = (
-        float(np.dot(np.asarray(surface, dtype=np.float64) - center, posterior_axis))
-        if surface is not None
-        else _ANCHOR_MAX_MM
-    )
-    surface_reach = float(np.clip(surface_reach, 0.0, _ANCHOR_MAX_MM))
+        planner = planner if planner is not None else make_planner(grader, config)
+        surface = planner._find_entry_point(center, posterior_axis, label)
+        surface_reach = (
+            float(np.dot(np.asarray(surface, dtype=np.float64) - center, posterior_axis))
+            if surface is not None
+            else _ANCHOR_MAX_MM
+        )
+        surface_reach = float(np.clip(surface_reach, 0.0, _ANCHOR_MAX_MM))
 
-    # One ray per direction, seated from the isthmus centre where the corridor
-    # is widest; the tangential grid then spreads entry points over that surface.
-    anchors, _travel = _seat_entries(
-        grader,
-        np.repeat(center[None, :], directions.shape[0], axis=0),
-        directions,
-        np.full(directions.shape[0], surface_reach),
-        label,
-        radius,
-    )
+        # One ray per direction, seated from the isthmus centre where the corridor
+        # is widest; the tangential grid then spreads entry points over that surface.
+        anchors, _travel = _seat_entries(
+            grader,
+            np.repeat(center[None, :], directions.shape[0], axis=0),
+            directions,
+            np.full(directions.shape[0], surface_reach),
+            label,
+            radius,
+        )
 
-    entries = []
-    entry_directions = []
-    for anchor, direction in zip(anchors, directions, strict=True):
-        # ``lateral_axis`` is deliberately *not* rotated with the direction: it is
-        # a fixed patient-frame axis, so the "a" offsets are a stable mediolateral
-        # slide across the entry surface for every candidate angle.  Only the
-        # second tangent follows the direction, keeping the pair perpendicular.
-        tangent = _unit(np.cross(direction, lateral_axis))
-        for a in offsets:
-            for b in offsets:
-                entries.append(anchor + a * lateral_axis + b * tangent)
-                entry_directions.append(direction)
+        entries = []
+        entry_directions = []
+        for anchor, direction in zip(anchors, directions, strict=True):
+            # ``lateral_axis`` is deliberately *not* rotated with the direction: it is
+            # a fixed patient-frame axis, so the "a" offsets are a stable mediolateral
+            # slide across the entry surface for every candidate angle.  Only the
+            # second tangent follows the direction, keeping the pair perpendicular.
+            tangent = _unit(np.cross(direction, lateral_axis))
+            for a in offsets:
+                for b in offsets:
+                    entries.append(anchor + a * lateral_axis + b * tangent)
+                    entry_directions.append(direction)
     # The anchors above sit where the whole cross-section first fits, which is
     # the right place to spread the tangential grid but the wrong place for a
     # head.  Each entry now climbs back along its own direction to the dorsal
@@ -1021,6 +1056,8 @@ def score_candidates(
     if without_ct:
         _warn_missing_ct(grader)
 
+    label = analysis.vertebra.label
+    _, maximum = nonnegative_convergence_window(config, label)
     if narrow:
         feasible = (
             (batch.medial_breach_mm <= 0.0)
@@ -1031,7 +1068,7 @@ def score_candidates(
             & (sampled_hu | without_ct)
             & movable
             & (convergence >= config.min_convergence_deg - 1e-6)
-            & (convergence <= config.max_convergence_deg + 1e-6)
+            & (convergence <= maximum + 1e-6)
         )
     else:
         feasible = (
@@ -1040,7 +1077,7 @@ def score_candidates(
             & (sampled_hu | without_ct)
             & movable
             & (convergence >= config.min_convergence_deg - 1e-6)
-            & (convergence <= config.max_convergence_deg + 1e-6)
+            & (convergence <= maximum + 1e-6)
         )
     if tip_batch is not None:
         if anterior_clear is None:
@@ -1051,7 +1088,6 @@ def score_candidates(
     if anterior_clear is not None:
         feasible &= np.asarray(anterior_clear, dtype=bool).reshape(-1)
 
-    label = analysis.vertebra.label
     nondiverging = convergence >= 0.0 if label in LUMBOSACRAL_LABELS else np.ones(count, bool)
     if rejections is not None:
         diverging = np.flatnonzero(feasible & ~nondiverging)
@@ -1236,6 +1272,11 @@ def optimize_screw(
     planner=None,
     narrow: bool = False,
     rejections: Optional[set[str]] = None,
+    *,
+    surface_entries: Optional[np.ndarray] = None,
+    fixed_diameter_mm: Optional[float] = None,
+    fixed_facet_grade: Optional[int] = None,
+    surface_candidate_filter: Optional[Callable[[Candidate], bool]] = None,
 ) -> List[Candidate]:
     """Best ``top_k`` trajectories for one pedicle in selection order.
 
@@ -1252,6 +1293,11 @@ def optimize_screw(
     ``narrow`` starts the search at the level preset, uses the wider
     :data:`NARROW_ENTRY_GRID_MM` and applies the medial-first feasibility
     checks in :func:`score_candidates`.
+
+    The S1 rod search supplies cortex seeds and holds diameter and facet grade
+    at the existing screw's values while testing body-aimed trajectories. Its
+    optional geometric filter runs before single grading, and it returns every
+    validated match for the caller to rank against the original screw.
     """
     center, _axis, width = _side_data(analysis, side)
     body_center = analysis.vertebral_body_center
@@ -1259,9 +1305,13 @@ def optimize_screw(
         return []
 
     planner = planner if planner is not None else make_planner(grader, config)
-    catalogue = planner._candidate_diameters(width, analysis.vertebra.name, narrow)
+    catalogue = (
+        (fixed_diameter_mm,) if fixed_diameter_mm is not None
+        else planner._candidate_diameters(width, analysis.vertebra.name, narrow)
+    )
     recommended = catalogue[0]
     label = int(analysis.vertebra.label)
+    _, maximum = nonnegative_convergence_window(config, label)
     window = level_convergence_window(label, config)
     target_length = l5_length_target(
         grader, analysis.vertebral_body_center, analysis.left_pedicle_width,
@@ -1405,6 +1455,7 @@ def optimize_screw(
             entry_grid_mm=entry_grid, corridor_radius_mm=diameter / 2.0,
             planner=planner, body_centered=body_centered, body_convergence_window=body_window,
             diagnostics=diagnostics,
+            surface_entries=surface_entries,
         )
         if not len(entries):
             return [], []
@@ -1419,7 +1470,7 @@ def optimize_screw(
         within_angles = (
             anterior_clear
             & (convergence >= config.min_convergence_deg - 1e-6)
-            & (convergence <= config.max_convergence_deg + 1e-6)
+            & (convergence <= maximum + 1e-6)
         )
         # A candidate-only search can run without a body measurement.
         # The planner requires that measurement before placing a screw.
@@ -1452,6 +1503,14 @@ def optimize_screw(
             diameter, entries[keep], targets[keep], lengths[keep], directions[keep], rejections,
             ray_directions=ray_directions[keep] if ray_directions is not None else None,
         )
+        if fixed_facet_grade is not None:
+            pool = [c for c in pool if c.facet_grade == fixed_facet_grade]
+        if surface_entries is not None:
+            return [
+                candidate for candidate in pool
+                if (surface_candidate_filter is None or surface_candidate_filter(candidate))
+                and validate(candidate)
+            ], []
         ranked = select_tier([c for c in pool if c.facet_grade < 2])
         if ranked or relaxed or not FACET_FALLBACK_KEEP:
             return ranked, []
@@ -1503,11 +1562,23 @@ def optimize_screw(
     # to a relaxed candidate or a facet fallback.
     sweeps: List[Tuple[bool, Optional[Tuple[float, float]]]] = [(False, None)]
     if label in LUMBOSACRAL_LABELS:
-        relaxed_window = nonnegative_convergence_window(config)
+        relaxed_window = nonnegative_convergence_window(config, label)
         if window is not None and window[0] <= window[1]:
             sweeps.append((True, window))
         if relaxed_window != window:
             sweeps.append((True, relaxed_window))
+
+    if surface_entries is not None:
+        # Alternate cortex seeds use the same body-aimed sweep and candidate
+        # grading, with the diameter held at the already validated size.
+        relaxed_window = nonnegative_convergence_window(config, label)
+        pool, _ = score_diameter(recommended, True, relaxed_window, DEFAULT_ENTRY_GRID_MM)
+        for candidate in pool:
+            if priority(candidate)[1]:
+                candidate.warnings.append(
+                    convergence_window_relaxed_warning(label, candidate.convergence_deg, window)
+                )
+        return pool
 
     preferred = []
     grids = (NARROW_ENTRY_GRID_MM,) if narrow else (DEFAULT_ENTRY_GRID_MM, NARROW_ENTRY_GRID_MM)

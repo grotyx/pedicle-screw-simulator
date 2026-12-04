@@ -2716,7 +2716,7 @@ def test_legacy_retries_facet_violation_after_seating(monkeypatch, retry):
             return 0, "no facet contact"
         if retry == "shorter" and length < np.linalg.norm(original_target - original_entry) - 1e-6:
             return 1, "screw abuts the cephalad facet"
-        return 2, "screw enters the cephalad facet (<1 mm)"
+        return 2, "screw enters the cephalad facet (≤1 mm)"
 
     monkeypatch.setattr(planner, "_seat_head_and_extend", record_seating)
     monkeypatch.setattr(auto_screw_planner, "facet_violation_grade", facet_grade)
@@ -2826,9 +2826,9 @@ def test_legacy_exhausts_seated_alternatives_in_l4_facet_phantom(monkeypatch, ke
 
     if keep:
         assert screw is not None
-        assert screw.metrics["facet_grade"] == 3
+        assert screw.metrics["facet_grade"] == 2
         assert screw.gertzbein_grade == "A"
-        assert any(w.startswith("Facet violation grade 3") for w in screw.warnings)
+        assert any(w.startswith("Facet violation grade 2") for w in screw.warnings)
     else:
         assert screw is None
         assert reason == "no left catalogue screw avoids cephalad facet violation"
@@ -2873,7 +2873,7 @@ def test_legacy_finds_facet_safe_alternate_ray_in_l4_phantom():
     entry = planner._find_entry_point(analysis.left_pedicle_center, axis, 28)
     target = planner._find_best_target(entry, axis, analysis.vertebral_body_center, 28, 6.0, side="left")
     head, tip = planner._seat_head_and_extend(entry, target, 6.0, 28, "left")
-    assert facet_violation_grade(planner._grader, head, tip, 6.0, 28)[0] == 3
+    assert facet_violation_grade(planner._grader, head, tip, 6.0, 28)[0] == 2
 
     screw = planner.plan_screw(analysis, "left")
 
@@ -2903,7 +2903,7 @@ def test_s1_legacy_finds_a_converging_ray_when_original_search_prefers_divergenc
     screw = planner.plan_screw(analysis, "left")
 
     assert screw is not None
-    assert 20.0 <= screw.convergence_angle <= 40.0
+    assert 20.0 <= screw.convergence_angle <= 35.0
     assert screw.gertzbein_grade == "A"
 
 
@@ -3024,7 +3024,7 @@ def test_legacy_compares_validated_facet_fallbacks_across_diameters(monkeypatch)
         auto_screw_planner, "facet_violation_grade",
         lambda _grader, _head, _tip, diameter, _label: (
             (3, "screw penetrates the cephalad facet")
-            if diameter > 5.0 else (2, "screw enters the cephalad facet (<1 mm)")
+            if diameter > 5.0 else (2, "screw enters the cephalad facet (≤1 mm)")
         ),
     )
 
@@ -3584,3 +3584,287 @@ def test_optimizer_checks_single_grade_before_report_of_crossing(monkeypatch, si
     monkeypatch.setattr(planner, "_legacy_fallback", Mock(return_value=(None, reason)))
     assert planner.plan_all([analysis], sides="left") == []
     assert planner.skipped_sides == [("L4", "left", reason)]
+
+
+@pytest.mark.parametrize("facet,breach,diameter,angle,left_x,aligned", [
+    (0, 0.0, 6.0, 25.0, 52.0, True),
+    (1, 0.0, 6.0, 25.0, 52.0, False),
+    (2, 0.0, 6.0, 25.0, 52.0, False),
+    (0, 1.0, 6.0, 25.0, 52.0, False),
+    (0, 0.0, 5.0, 25.0, 52.0, False),
+    (0, 0.0, 6.0, 15.0, 52.0, False),
+    (0, 0.0, 5.0, 25.0, 50.0, False),
+])
+def test_optimizer_aligns_s1_to_final_same_side_l5(
+    monkeypatch, facet, breach, diameter, angle, left_x, aligned,
+):
+    from tests.test_trajectory_optimizer import _construct_candidate
+
+    ct, mask = _make_bone_cylinder()
+    planner = AutoScrewPlanner(ct, mask)
+    s1 = _make_analysis(label=26, name="S1")
+    l5 = _make_analysis()
+    original = _construct_candidate([left_x, 45.0, 0.0], 25.0, 1.0)
+    alternative = _construct_candidate([42.0, 65.0, 0.0], angle, 0.95)
+    alternative.facet_grade = facet
+    alternative.breach_mm = breach
+    alternative.diameter = diameter
+    l5_candidate = _construct_candidate([50.0, 45.0, 30.0], 20.0, 1.0)
+
+    def candidates(analysis, side, *_):
+        pool = [original, alternative] if analysis is s1 else [l5_candidate]
+        return pool, analysis
+
+    def as_screw(analysis, side, candidate, sizing=None):
+        name = analysis.vertebra.name
+        entry = candidate.entry
+        if name == "L5":
+            # The finalized L5 can differ from the chosen candidate after rechecks.
+            entry = np.array([40.0, 40.0, 30.0]) if side == "left" else candidate.entry
+        return _alignment_screw(
+            name, side, candidate.convergence_deg, entry_lps=entry,
+            gertzbein_grade="B" if candidate.breach_mm else "A",
+            diameter_mm=candidate.diameter, breach_mm=candidate.breach_mm,
+            metrics={"facet_grade": candidate.facet_grade},
+        ), None
+
+    monkeypatch.setattr(planner, "_optimize_side", candidates)
+    monkeypatch.setattr(planner, "_finish_optimized_side", as_screw)
+    monkeypatch.setattr(planner, "_screw_from_candidate", as_screw)
+
+    results = planner.plan_all([s1, l5])
+
+    assert not planner.skipped_sides
+    assert len(results) == 4
+    left = next(s for s in results if (s.vertebra_name, s.side) == ("S1", "left"))
+    right = next(s for s in results if (s.vertebra_name, s.side) == ("S1", "right"))
+    np.testing.assert_array_equal(left.entry_lps, alternative.entry if aligned else original.entry)
+    np.testing.assert_array_equal(right.entry_lps, original.entry)
+    prefix = "Rod line to L5 deviates laterally by "
+    warnings = [w for w in left.warnings if w.startswith(prefix)]
+    assert bool(warnings) == (not aligned and left_x > 50.0)
+    if warnings:
+        assert len(warnings) == 1
+        assert float(warnings[0].removeprefix(prefix).removesuffix(" mm")) == 12.0
+    assert not any(w.startswith("Rod line to L5") for w in right.warnings)
+
+
+def test_s1_rod_search_reaches_l5_x_outside_the_pedicle_grid(monkeypatch):
+    from src.core.pedicle_analyzer import PedicleAnalyzer
+
+    _, s1 = _make_bone_cylinder(label=26)
+    _, l5 = _make_bone_cylinder(label=27)
+    s1_arr = sitk.GetArrayFromImage(s1)
+    # Connect the wider S1 posterior entry to the body so a safe screw can use it.
+    s1_arr[10:30, 19:45, 35:56] = 26
+    bone = np.concatenate((s1_arr, sitk.GetArrayFromImage(l5)))
+    mask = sitk.GetImageFromArray(bone)
+    ct = sitk.GetImageFromArray(np.where(bone, 450, -50).astype(np.int16))
+    s1_analysis = _make_analysis(label=26, name="S1", left_width=6.5)
+    s1_analysis.vertebra = next(v for v in PedicleAnalyzer(mask).get_available_vertebrae() if v.label == 26)
+    l5_analysis = _make_analysis(
+        left_center=np.array([40.0, 37.0, 60.0]),
+        body_center=np.array([30.0, 18.0, 60.0]),
+    )
+    planner = AutoScrewPlanner(ct, mask, config=PlannerConfig(endplate_parallel=False))
+
+    # Place L5 farther lateral than the S1 grid, but inside the broad S1 corridor.
+    original = next(s for s in planner.plan_all([s1_analysis], sides="left") if s.vertebra_name == "S1")
+    l5_entry = np.array([52.0, 44.0, 60.0])
+    original_finish = planner._finish_optimized_side
+
+    def finish(analysis, side, candidate, sizing):
+        if analysis is l5_analysis:
+            return _alignment_screw("L5", "left", 20.0, entry_lps=l5_entry), None
+        return original_finish(analysis, side, candidate, sizing)
+
+    monkeypatch.setattr(planner, "_finish_optimized_side", finish)
+    chosen = next(s for s in planner.plan_all([s1_analysis, l5_analysis], sides="left")
+                  if s.vertebra_name == "S1")
+
+    assert abs(chosen.entry_lps[0] - l5_entry[0]) < 1.0
+    assert abs(original.entry_lps[0] - l5_entry[0]) > 6.0
+    assert chosen.diameter_mm == original.diameter_mm
+    assert chosen.gertzbein_grade == original.gertzbein_grade == "A"
+    assert chosen.metrics["facet_grade"] == original.metrics["facet_grade"] == 0
+    assert 20.0 <= chosen.convergence_angle <= 35.0
+    assert chosen.target_lps[0] > s1_analysis.vertebral_body_center[0]
+
+
+@pytest.mark.parametrize("offset,improvement,length,outside_band,replace_screw", [
+    (3.0, 3.0, 50.0, False, False),
+    (12.0, 1.99, 50.0, False, False),
+    (12.0, 2.0, 50.0, False, True),
+    (12.0, 12.0, 45.0, False, False),
+    (12.0, 12.0, 50.0, True, False),
+    (22.4, 22.4, 50.0, False, True),
+])
+def test_s1_alignment_preserves_length_and_endplate_band(
+    monkeypatch, offset, improvement, length, outside_band, replace_screw,
+):
+    from src.core import auto_screw_planner
+    from src.core.auto_screw_planner import LEGACY_WIDTH_RECHECK_WARNING
+    from src.core.trajectory_optimizer import endplate_band_relaxed_warning
+    from tests.test_trajectory_optimizer import _construct_candidate
+
+    ct, mask = _make_bone_cylinder()
+    planner = AutoScrewPlanner(ct, mask)
+    s1 = _make_analysis(label=26, name="S1")
+    sizing_warnings = [
+        "Diameter reduced from 6.5 to 6.0 mm after trajectory checks",
+        LEGACY_WIDTH_RECHECK_WARNING,
+    ]
+    screw = _alignment_screw(
+        "S1", "left", 25.0, entry_lps=np.array([40.0 + offset, 40.0, 0.0]),
+        metrics={"facet_grade": 0, "endplate_angle_deg": 0.0},
+        length_mm=25.0 if offset == 22.4 else 50.0, warnings=sizing_warnings.copy(),
+    )
+    l5 = _alignment_screw("L5", "left", 20.0, entry_lps=np.array([40.0, 40.0, 30.0]))
+    candidate = _construct_candidate([40.0 + offset - improvement, 40.0, 0.0], 25.0, 1.0)
+    candidate.length = length
+    if outside_band:
+        candidate.endplate_deviation_deg = 15.0
+        candidate.warnings.append(endplate_band_relaxed_warning(planner.config.endplate_tolerance_deg))
+    aligned = _alignment_screw(
+        "S1", "left", 25.0, entry_lps=candidate.entry, length_mm=length,
+        metrics={"facet_grade": 0, "endplate_angle_deg": candidate.endplate_deviation_deg},
+        warnings=candidate.warnings.copy(),
+    )
+    monkeypatch.setattr(auto_screw_planner, "s1_rod_entry_seeds", Mock(return_value=np.empty((0, 3))))
+    monkeypatch.setattr(planner, "_screw_from_candidate", Mock(return_value=(aligned, None)))
+    search = Mock(side_effect=lambda screw, x: planner._aligned_s1_candidate(screw, x, (s1, s1, [candidate])))
+    results = [l5, screw]
+
+    planner._align_s1_entries(results, search)
+
+    assert search.call_count == int(offset > 3.0)
+    assert results[1] is (aligned if replace_screw else screw)
+    assert all(results[1].warnings.count(warning) == 1 for warning in sizing_warnings)
+
+
+def test_s1_alignment_search_failure_keeps_planned_screws_and_checks_both_sides(caplog):
+    ct, mask = _make_bone_cylinder()
+    planner = AutoScrewPlanner(ct, mask)
+    screws = [
+        _alignment_screw("L5", "left", 20.0),
+        _alignment_screw("L5", "right", 20.0),
+        _alignment_screw("S1", "left", 25.0, entry_lps=np.array([32.0, 40.0, 0.0])),
+        _alignment_screw("S1", "right", 25.0, entry_lps=np.array([8.0, 40.0, 0.0])),
+    ]
+    results = screws.copy()
+    search = Mock(side_effect=[RuntimeError("synthetic search failure"), None])
+
+    planner._align_s1_entries(results, search)
+
+    assert search.call_count == 2
+    assert all(actual is expected for actual, expected in zip(results, screws, strict=True))
+    assert all(screw.warnings == ["Rod line to L5 deviates laterally by 12.0 mm"]
+               for screw in results[2:])
+    assert "S1 rod alignment search failed" in caplog.text
+
+
+def test_legacy_s1_alignment_uses_width_recheck_sizing(monkeypatch):
+    from src.core import auto_screw_planner
+    from src.core.auto_screw_planner import LEGACY_WIDTH_RECHECK_WARNING
+
+    ct, mask = _make_bone_cylinder()
+    planner = AutoScrewPlanner(ct, mask, config=PlannerConfig(mode="legacy"))
+    s1 = _make_analysis(label=26, name="S1", left_width=7.0)
+    s1.legacy_pedicle_widths = {"left": 4.0}
+    l5 = _make_analysis()
+    original = _alignment_screw(
+        "S1", "left", 25.0, entry_lps=np.array([52.0, 40.0, 0.0]),
+        warnings=[LEGACY_WIDTH_RECHECK_WARNING], metrics={"facet_grade": 0},
+    )
+    l5_screw = _alignment_screw("L5", "left", 20.0, entry_lps=np.array([40.0, 40.0, 30.0]))
+    monkeypatch.setattr(
+        planner, "_plan_screw_with_earlier_l5",
+        lambda analysis, side: (original if analysis is s1 else l5_screw, None),
+    )
+    monkeypatch.setattr(auto_screw_planner, "s1_rod_entry_seeds", Mock(return_value=np.array([[40., 40., 0.]])))
+    optimize = Mock(return_value=[])
+    monkeypatch.setattr(auto_screw_planner, "optimize_screw", optimize)
+
+    assert planner.plan_all([s1, l5], sides="left")[0] is original
+    args, kwargs = optimize.call_args
+    assert args[1].left_pedicle_width == 4.0
+    assert kwargs["narrow"]
+
+
+@pytest.mark.parametrize("include_preferred_angle", [False, True])
+def test_s1_rod_search_keeps_equal_relaxed_angle_candidates(monkeypatch, include_preferred_angle):
+    from src.core import auto_screw_planner, trajectory_optimizer
+
+    bone = np.zeros((40, 80, 80), dtype=np.uint8)
+    bone[8:32, 8:66, 8:72] = 26
+    mask = _make_image(bone)
+    ct = _make_image(np.where(bone, 450, -50).astype(np.int16))
+    s1 = _make_analysis(label=26, name="S1", left_width=7.0)
+    config = PlannerConfig(endplate_parallel=False, implant_lengths_mm=(40.0,))
+    planner = AutoScrewPlanner(ct, mask, config=config)
+    original = _alignment_screw(
+        "S1", "left", 15.0, entry_lps=np.array([67.0, 63.0, 20.0]), metrics={"facet_grade": 0},
+    )
+    head = np.array([55.0, 63.0, 20.0])
+    angles = np.radians([15.0, 25.0] if include_preferred_angle else [15.0])
+    tips = head - 40.0 * np.column_stack((np.sin(angles), np.cos(angles), np.zeros(len(angles))))
+    monkeypatch.setattr(auto_screw_planner, "s1_rod_entry_seeds", Mock(return_value=head[None, :]))
+    monkeypatch.setattr(
+        trajectory_optimizer, "generate_candidates",
+        Mock(return_value=(np.tile(head, (len(angles), 1)), tips, np.full(len(angles), 40.0))),
+    )
+
+    aligned = planner._aligned_s1_candidate(original, head[0], (s1, s1, []))
+
+    assert aligned is not None
+    assert aligned.convergence_angle == pytest.approx(15.0)
+    np.testing.assert_array_equal(aligned.entry_lps, head)
+    assert any(w.startswith("Convergence window relaxed") for w in aligned.warnings)
+
+
+@pytest.mark.parametrize("include_in_band,endplate_parallel,expected_offset,expected_angle,expected_warnings", [
+    (True, True, 2.0, 0.0, []),
+    (False, True, 0.0, 15.0, ["Endplate band relaxed: deviation 15° exceeds the ±10° tolerance"]),
+    (True, False, 0.0, 15.0, []),
+])
+def test_s1_rod_search_prefers_endplate_band(
+    monkeypatch, include_in_band, endplate_parallel, expected_offset, expected_angle, expected_warnings,
+):
+    from src.core import auto_screw_planner, trajectory_optimizer
+
+    bone = np.zeros((40, 80, 80), dtype=np.uint8)
+    bone[8:32, 8:66, 8:72] = 26
+    mask = _make_image(bone)
+    ct = _make_image(np.where(bone, 450, -50).astype(np.int16))
+    s1 = _make_analysis(
+        label=26, name="S1", left_width=7.0, upper_endplate_normal=np.array([0.0, 0.0, 1.0]),
+    )
+    config = PlannerConfig(
+        endplate_parallel=endplate_parallel, endplate_tolerance_deg=10.0, implant_lengths_mm=(40.0,),
+    )
+    planner = AutoScrewPlanner(ct, mask, config=config)
+    entry_x = 55.0
+    original = _alignment_screw(
+        "S1", "left", 25.0, entry_lps=np.array([67.0, 63.0, 20.0]),
+        metrics={"facet_grade": 0, "endplate_angle_deg": 15.0},
+    )
+    heads = np.array([[entry_x, 63.0, 16.0], [entry_x + 2.0, 63.0, 16.0]])
+    if not include_in_band:
+        heads = heads[:1]
+    pitch = np.radians([15.0, 0.0][:len(heads)])
+    convergence = np.radians(25.0)
+    tips = heads + 40.0 * np.column_stack((
+        -np.sin(convergence) * np.cos(pitch), -np.cos(convergence) * np.cos(pitch), np.sin(pitch),
+    ))
+    monkeypatch.setattr(auto_screw_planner, "s1_rod_entry_seeds", Mock(return_value=heads[:1]))
+    monkeypatch.setattr(
+        trajectory_optimizer, "generate_candidates",
+        Mock(return_value=(heads, tips, np.full(len(heads), 40.0))),
+    )
+
+    aligned = planner._aligned_s1_candidate(original, entry_x, (s1, s1, []))
+
+    assert aligned is not None
+    assert abs(aligned.entry_lps[0] - entry_x) == pytest.approx(expected_offset)
+    assert aligned.metrics["endplate_angle_deg"] == pytest.approx(expected_angle)
+    assert [w for w in aligned.warnings if w.startswith("Endplate band relaxed")] == expected_warnings

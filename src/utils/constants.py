@@ -258,4 +258,5 @@ CBT_DEFAULTS = {
 # Zhang 2024 Delphi consensus on when CBT must not be used; attached to every
 # planned CBT screw so the reviewer is reminded to rule these out on the CT.
 CBT_CONTRAINDICATION_NOTE = ("CBT consensus contraindications: spondylolisthesis grade >= 3, pars defect, "
-                             "absent lamina/isthmus, rotational deformity > 2° (Zhang 2024)")
+                             "absent lamina/isthmus, degenerative scoliosis with vertebral rotation above grade II "
+                             "(Zhang 2024)")

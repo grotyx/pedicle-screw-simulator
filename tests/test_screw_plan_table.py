@@ -109,6 +109,7 @@ def _known_warnings():
     info = [
         "Diameter reduced from 6.5 to 5.5 mm for cortical containment",
         "Entry moved 2 mm laterally to protect the medial wall",
+        "Rod line to L5 deviates laterally by 12.0 mm",
         CBT_CONTRAINDICATION_NOTE,
         OPTIMIZER_FALLBACK_WARNING,
         "High convergence angle 32.0° — verify on CT",

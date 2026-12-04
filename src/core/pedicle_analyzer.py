@@ -379,8 +379,8 @@ class PedicleAnalyzer:
     # caudal, which no L2 pedicle does.  Such a fit is discarded in favour of
     # body centre -> isthmus.
     MAX_AXIS_TILT_RATIO: float = 0.7
-    #: S1 axes converge toward the promontory within this range (deg).
-    S1_CONVERGENCE_RANGE_DEG = (20.0, 40.0)
+    #: Anatomical seed directions toward the promontory, independent of the screw cap.
+    S1_CORRIDOR_CONVERGENCE_RANGE_DEG = (20.0, 40.0)
     #: Lateral half-width of each target's anterior-wall search (mm).
     S1_TARGET_X_BAND_MM = 5.0
     #: S1 targets sit this far behind the local anterior cortex (mm).
@@ -1683,9 +1683,10 @@ class PedicleAnalyzer:
         hole between them, and the ala is mostly sacrum.  The isthmus search
         therefore tends to settle on the lamina behind the canal, and its axis
         on the ala; following either lands the entry on the midline or finds
-        no corridor at all.  An S1 screw runs from the dorsal surface through
-        the pedicle, converging 20-40 deg, parallel to the upper endplate, to
-        the anterior cortex near the midline. Lines of that family are cast
+        no corridor at all.  Anatomical seed lines traverse the pedicle
+        toward the anterior cortex near the midline, converging 20-40 deg and
+        running parallel to the upper endplate. These directions seed the
+        screw search, which enforces its own convergence cap. Lines are cast
         back from targets just behind the local anterior cortex. Among those
         with an unbroken S1 bone run of at least ``S1_MIN_CORRIDOR_MM``, the
         one with the largest minimum core clearance sets this side's centre
@@ -1734,7 +1735,7 @@ class PedicleAnalyzer:
             core = width[trim:max(run - trim, 0)]
             return float(steps[run - 1]) if run else 0.0, core
 
-        low, high = self.S1_CONVERGENCE_RANGE_DEG
+        low, high = self.S1_CORRIDOR_CONVERGENCE_RANGE_DEG
         height_band = max(2.0, self._spacing[2])
         for side in ("left", "right"):
             if self._recorded_center(result, side) is None:

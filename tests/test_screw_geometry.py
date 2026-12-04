@@ -194,10 +194,9 @@ class TestGuideHandle:
             target_from_guide_drag(entry, target, handle, handle, entry)
 
 
-def test_high_convergence_threshold_allows_routine_s1_angles():
-    """S1 aims at the promontory, so 30-40 deg is routine there, not a flag."""
+def test_high_convergence_threshold_uses_the_s1_cap():
     from src.core.screw_geometry import high_convergence_threshold_deg
 
     assert high_convergence_threshold_deg(27) == 30.0   # L5
     assert high_convergence_threshold_deg(20) == 30.0   # T12
-    assert high_convergence_threshold_deg(26) == 40.0   # S1
+    assert high_convergence_threshold_deg(26) == 35.0   # S1

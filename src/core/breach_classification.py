@@ -30,7 +30,7 @@ Point3 = Sequence[float]
 #: facet joint above the instrumented level.
 PROXIMAL_FRACTION = 0.3
 
-#: Penetration at or beyond this depth counts as a frank facet violation.
+#: Penetration beyond this depth counts as a frank facet violation.
 FACET_PENETRATION_MM = 1.0
 
 #: Prefix of the note a medial breach raises.  It is regenerated on every
@@ -85,8 +85,8 @@ def facet_violation_grade(
 
     * 0 — the screw stays more than ``FACET_CONTACT_DISTANCE_MM`` away,
     * 1 — it comes within that distance without entering the cephalad label,
-    * 2 — it enters it by less than ``FACET_PENETRATION_MM``,
-    * 3 — it penetrates it by at least that much.
+    * 2 — it enters it by at most ``FACET_PENETRATION_MM``,
+    * 3 — it penetrates it by more than that.
 
     Grade 0 is also reported when the cephalad vertebra is missing (the top of
     the labelled range, or simply not segmented), with a distinguishing text.
@@ -101,7 +101,7 @@ def facet_violation_grade(
     descriptions = (
         "no facet contact",
         "screw abuts the cephalad facet",
-        "screw enters the cephalad facet (<1 mm)",
+        "screw enters the cephalad facet (≤1 mm)",
         "screw penetrates the cephalad facet",
     )
     return grade, descriptions[grade]
@@ -154,7 +154,7 @@ def facet_violation_grades_batch(
         d_out, d_in = grader.distances_at_points(points[proximal], cephalad)
         entered = d_out == 0.0
         sample_grades = np.where(
-            entered, np.where(d_in >= FACET_PENETRATION_MM, 3, 2),
+            entered, np.where(d_in > FACET_PENETRATION_MM, 3, 2),
             d_out <= FACET_CONTACT_DISTANCE_MM,
         )
         block = np.zeros(proximal.shape, dtype=np.int8)

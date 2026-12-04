@@ -71,7 +71,18 @@ def test_facet_grade_2_when_penetration_is_under_a_millimetre():
     grader = ScrewGrader(_two_level(spacing=(0.5, 0.5, 0.5)))
     grade, text = facet_violation_grade(grader, (15.0, 24.0, 17.5), (15.0, 6.0, 17.5), 1.0, 28)
     assert grade == 2
-    assert text == "screw enters the cephalad facet (<1 mm)"
+    assert text == "screw enters the cephalad facet (≤1 mm)"
+
+
+@pytest.mark.parametrize("depth,expected", [(0.99, 2), (1.00, 2), (1.01, 3)])
+def test_facet_penetration_grade_boundary(monkeypatch, depth, expected):
+    grader = ScrewGrader(_two_level())
+    monkeypatch.setattr(
+        grader, "distances_at_points",
+        lambda points, label: (np.zeros(len(points)), np.full(len(points), depth)),
+    )
+    grade, _ = facet_violation_grade(grader, (30, 48, 36), (30, 12, 36), 4, 28)
+    assert grade == expected
 
 
 def test_facet_grade_0_when_the_cephalad_label_is_absent():
@@ -122,7 +133,7 @@ def test_batch_facet_grades_match_scalar_at_penetration_boundary():
                                   for length in (30, 26, 21, 37, 33, 19, 44, 0)])
     expected = [facet_violation_grade(grader, e, t, 1.0, 28)[0]
                 for e, t in zip(entries, targets, strict=True)]
-    assert expected == [0, 1, 2, 3, 3, 2, 3, 3]
+    assert expected == [0, 1, 2, 2, 3, 2, 2, 2]
     np.testing.assert_array_equal(
         facet_violation_grades_batch(grader, entries, targets, 1.0, 28), expected
     )
@@ -140,11 +151,11 @@ def test_facet_batch_matches_scalar_at_exact_proximal_boundary():
     entry = np.array([30, 48, 20])
     target = np.array([37.51824144737043, 14.030714889936704, 16.183756473929733])
 
-    assert facet_violation_grade(grader, entry, target, 4, 28)[0] == 3
+    assert facet_violation_grade(grader, entry, target, 4, 28)[0] == 2
     entries = np.array([entry, [np.nan, 48, 20], entry])
     targets = np.array([target, target, [np.inf, 14, 16]])
     np.testing.assert_array_equal(
-        facet_violation_grades_batch(grader, entries, targets, 4, 28), [3, 0, 0]
+        facet_violation_grades_batch(grader, entries, targets, 4, 28), [2, 0, 0]
     )
     assert facet_violation_grade(grader, entry, targets[-1], 4, 28)[0] == 0
 
@@ -163,5 +174,5 @@ def test_oblique_facet_grades_match_for_mirrored_sides():
 
     scalar = [facet_violation_grade(grader, head, tip, 4, 28)[0]
               for head, tip in zip(entries, targets, strict=True)]
-    assert scalar == [3, 3]
+    assert scalar == [2, 2]
     np.testing.assert_array_equal(facet_violation_grades_batch(grader, entries, targets, 4, 28), scalar)

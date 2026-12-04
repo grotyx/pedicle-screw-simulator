@@ -167,6 +167,7 @@ def test_cbt_screw_angles_and_size():
     assert screw.gertzbein_grade in {"A", "B"}
     assert screw.metrics["trajectory_type"] == "cbt"
     assert CBT_CONTRAINDICATION_NOTE in screw.warnings
+    assert "degenerative scoliosis with vertebral rotation above grade II" in CBT_CONTRAINDICATION_NOTE
 
 
 def test_a_cbt_screw_on_a_narrow_pedicle_is_not_flagged_narrow():

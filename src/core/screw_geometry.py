@@ -18,6 +18,8 @@ from typing import Optional, Sequence, Tuple
 
 Point3 = Sequence[float]
 
+S1_PREFERRED_CONVERGENCE_DEG = (20.0, 35.0)
+
 
 def unit_trajectory(entry: Point3, target: Point3) -> Tuple[float, float, float]:
     dx = float(target[0]) - float(entry[0])
@@ -30,12 +32,8 @@ def unit_trajectory(entry: Point3, target: Point3) -> Tuple[float, float, float]
 
 
 def high_convergence_threshold_deg(label: int) -> float:
-    """Convergence above which a screw is flagged for review on CT.
-
-    S1 screws aim medially at the promontory, where 30-40 deg is routine, so
-    only angles beyond its 40 deg window are flagged there.
-    """
-    return 40.0 if label == 26 else 30.0
+    """Convergence above which a screw is flagged for review on CT."""
+    return S1_PREFERRED_CONVERGENCE_DEG[1] if label == 26 else 30.0
 
 
 def convergence_angle_deg(entry: Point3, target: Point3, side: Optional[str]) -> float:

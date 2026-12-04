@@ -22,12 +22,12 @@ current version; every other place the version appears is derived from it.
   within the lowest feasible fallback grade. Fallbacks compare facet grade,
   window fit and trajectory score across diameters, sweeps and planners.
 - Traditional L1–L5 and S1 planning excludes laterally diverging screws.
-  L5 targets 15–35° and S1 targets 20–40°, within the configured limits.
+  L5 targets 15–35° and S1 targets 20–35°, within the configured limits.
   The Optimizer excludes negative convergence before forming its endplate
   pool. An empty or unsuccessful target window leads to a body-centred
-  sweep across the configured nonnegative range. A feasible angle outside
-  the target range carries a Safety warning. CBT is exempt because it
-  diverges laterally by design.
+  sweep across the configured nonnegative range, capped at 35° at S1. A
+  feasible angle outside the target range carries a Safety warning. CBT is
+  exempt because it diverges laterally by design.
 - Uncontained narrow screws allowed by the placement option are considered
   after exhausting facet grade 0–1 trajectories that pass the narrow rule.
   The option allows a craniocaudal breach within the selected grade at the smallest
@@ -36,11 +36,23 @@ current version; every other place the version appears is derived from it.
   seated trajectory, with the longest feasible length as the fallback.
 - S1 corridors aim at the promontory using the local anterior cortex.
   A side without a suitable corridor keeps its isthmus result.
-- The "High convergence angle" review flag starts above 40° at S1 (30°
-  elsewhere), since 30–40° is routine for an S1 screw.
+- The "High convergence angle" review flag starts above 35° at S1 and
+  30° elsewhere.
+- When L5 and S1 are planned on the same side, traditional planning adds S1
+  posterior entry seeds at the final L5 entry’s mediolateral coordinate. It
+  searches only above a 3 mm lateral offset and requires at least 2 mm of
+  improvement. A replacement preserves screw length or extends it, matches
+  the original safety keys, and retains endplate-band compliance and sizing
+  warnings. Offsets above the coordinator’s 10 mm review threshold carry a warning.
 
 ### Fixed
 
+- L5–S1 alignment ranks endplate-band compliance before lateral offset among
+  eligible replacement candidates. An out-of-band replacement reports its
+  measured deviation and the configured tolerance.
+- The CBT contraindication warning identifies degenerative scoliosis with
+  vertebral rotation above grade II.
+- The Babu-style facet grade assigns exactly 1 mm of penetration to grade 2.
 - Both traditional planners require the final entry and tip to stay on the
   requested side of the vertebral body centre. CBT is exempt.
 - Traditional planning reports the same-side rule as the skip reason only

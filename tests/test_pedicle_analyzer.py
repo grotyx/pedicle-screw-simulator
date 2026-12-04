@@ -2117,3 +2117,19 @@ def test_l5_axial_fallback_rejects_the_near_midline_fragment_as_a_pedicle():
 
     assert result.right_pedicle_center is not None
     assert result.left_pedicle_center is None
+
+
+
+def test_s1_analysis_keeps_steep_corridor_as_a_planning_seed():
+    _, y, x = np.indices((40, 80, 80))
+    bone = np.zeros((40, 80, 80), dtype=np.uint8)
+    bone[10:30, 10:22, 24:57] = 26
+    center_x = 40.0 + np.tan(np.radians(40.0)) * (y - 15.0)
+    bone[10:30] = np.where(
+        ((y >= 22) & (y < 55) & (np.abs(x - center_x) <= 4))[10:30],
+        26, bone[10:30],
+    )
+
+    result = _s1_corridor_case(bone, sides=("left",))
+
+    assert _convergence_deg(result.left_pedicle_axis) == pytest.approx(40.0)
