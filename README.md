@@ -110,7 +110,9 @@ python -m pip install -r requirements-lock.txt
 The GitHub **Build desktop packages** workflow creates separate archives for:
 
 - macOS Apple Silicon (`.app`)
-- Windows x64: an installer (per-user, no administrator prompt) and a portable ZIP
+- Windows x64: a one-file web installer, a full offline installer, and a portable ZIP
+
+Run `…-Windows-x64-WebSetup.exe` on Windows 10 or 11. It downloads the latest release (about 4.5 GB), checks free space, and installs per user without administrator approval. The installed app checks for updates automatically.
 
 See [Desktop Build Guide](docs/BUILDING_DESKTOP.md). The macOS package is not Apple-notarized yet, so Gatekeeper may require right-clicking the app and selecting **Open**.
 

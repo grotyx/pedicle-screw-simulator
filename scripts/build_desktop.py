@@ -20,6 +20,7 @@ from src.core.totalseg_integration import SPINE_TASK_IDS  # noqa: E402
 
 SPEC = ROOT / "packaging" / "PedicleScrewSimulator.spec"
 INSTALLER_SCRIPT = ROOT / "packaging" / "PedicleScrewSimulator.iss"
+WEB_INSTALLER_SCRIPT = ROOT / "packaging" / "RadWrightScrewWebSetup.iss"
 WINDOWS_VERSION_TEMPLATE = ROOT / "packaging" / "windows_version_info.template.txt"
 BUILD_DIR = ROOT / "build"
 DIST = ROOT / "dist"
@@ -185,22 +186,16 @@ def _find_iscc() -> Path | None:
     return next((Path(c) for c in candidates if c and Path(c).is_file()), None)
 
 
-def _build_windows_installer() -> Path:
-    """Wrap the PyInstaller folder in an Inno Setup installer (Setup.exe + .bin slices)."""
+def _build_windows_installers() -> list[Path]:
+    """Build the full installer and the standalone web bootstrapper."""
     iscc = _find_iscc()
     if iscc is None:
         raise FileNotFoundError("Inno Setup 6 (ISCC.exe) not found; install it or pass --no-installer.")
-    subprocess.run(
-        [
-            str(iscc),
-            f"/DAppVersion={VERSION}",
-            f"/DSourceDir={DIST / PRODUCT}",
-            f"/DOutputDir={RELEASE}",
-            str(INSTALLER_SCRIPT),
-        ],
-        check=True,
-    )
-    return RELEASE / f"{PACKAGE}-{VERSION}-Windows-x64-Setup.exe"
+    command = [str(iscc), f"/DAppVersion={VERSION}", f"/DOutputDir={RELEASE}"]
+    subprocess.run([*command, f"/DSourceDir={DIST / PRODUCT}", str(INSTALLER_SCRIPT)], check=True)
+    subprocess.run([*command, str(WEB_INSTALLER_SCRIPT)], check=True)
+    return [RELEASE / f"{PACKAGE}-{VERSION}-Windows-x64-{label}.exe"
+            for label in ("Setup", "WebSetup")]
 
 
 def main() -> None:
@@ -213,7 +208,7 @@ def main() -> None:
     parser.add_argument(
         "--no-installer",
         action="store_true",
-        help="On Windows, build only the ZIP and skip the Inno Setup installer.",
+        help="On Windows, skip the full and web Inno Setup installers.",
     )
     args = parser.parse_args()
 
@@ -228,7 +223,8 @@ def main() -> None:
     elif sys.platform.startswith("win"):
         archive = _archive_windows()
         if not args.no_installer:
-            print(f"Windows installer created: {_build_windows_installer()}")
+            for installer in _build_windows_installers():
+                print(f"Windows installer created: {installer}")
     else:
         raise RuntimeError("Desktop packaging currently supports macOS and Windows.")
 

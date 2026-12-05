@@ -278,7 +278,7 @@ def test_windows_installer_installs_per_user_and_takes_its_version_from_the_buil
     assert "/DAppVersion=" in build_script
     workflow = (root / ".github" / "workflows" / "build-desktop.yml").read_text(encoding="utf-8")
     assert "innosetup" in workflow
-    assert "release/*.exe" in workflow
+    assert "release/*-Setup.exe" in workflow
 
 
 def test_builds_carry_the_radwright_screw_icon():
@@ -317,3 +317,17 @@ def test_downloads_and_app_metadata_carry_the_radwright_screw_name():
     version_info = (root / "packaging" / "windows_version_info.template.txt").read_text(encoding="utf-8")
     assert "StringStruct('ProductName', 'RadWright Screw')" in version_info
     assert "StringStruct('FileDescription', 'RadWright Screw')" in version_info
+
+
+def test_web_setup_matches_full_installer_identity_and_update_server():
+    from src.core.app_update import DEFAULT_UPDATE_URL
+
+    packaging = Path(__file__).resolve().parents[1] / "packaging"
+    full = (packaging / "PedicleScrewSimulator.iss").read_text(encoding="utf-8")
+    web = (packaging / "RadWrightScrewWebSetup.iss").read_text(encoding="utf-8")
+    for key in ("AppId", "AppName", "DefaultDirName", "PrivilegesRequired", "SetupIconFile"):
+        assert next(line for line in full.splitlines() if line.startswith(f"{key}=")) in web.splitlines()
+    assert f"UpdateURL = '{DEFAULT_UPDATE_URL}';" in web
+    assert "OutputBaseFilename=RadWright-Screw-{#AppVersion}-Windows-x64-WebSetup" in web
+    workflow = (packaging.parent / ".github" / "workflows" / "build-desktop.yml").read_text(encoding="utf-8")
+    assert "release/*-WebSetup.exe" in workflow

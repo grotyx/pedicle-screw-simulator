@@ -13,6 +13,11 @@ current version; every other place the version appears is derived from it.
 
 ## [Unreleased]
 
+### Added
+
+- A one-file Windows web installer downloads and verifies the latest release,
+  installs it per user, and enables the existing automatic updates.
+
 ### Fixed
 
 - Fixed a 0.2.9 regression where automatic planning on some CT scans placed a

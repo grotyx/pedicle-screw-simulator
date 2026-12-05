@@ -10,13 +10,15 @@ Build details are in [Desktop Build Guide](BUILDING_DESKTOP.md).
 
 | Platform | File | How it installs | Updates |
 |:--|:--|:--|:--|
-| Windows x64 + NVIDIA GPU | `RadWright-Screw-<ver>-Windows-x64-Setup.exe` + `…-Setup-1.bin` | Per user, `%LOCALAPPDATA%\Programs\RadWright Screw`, no administrator prompt | Automatic, changed layers only |
+| Windows x64 (web) | `RadWright-Screw-<ver>-Windows-x64-WebSetup.exe` | Downloads the latest release and installs per user | Automatic, changed layers only |
+| Windows x64 (offline) | `RadWright-Screw-<ver>-Windows-x64-Setup.exe` + `…-Setup-1.bin` | Per user, `%LOCALAPPDATA%\Programs\RadWright Screw`, no administrator prompt | Automatic, changed layers only |
 | Windows x64 (portable) | `RadWright-Screw-<ver>-Windows-x64.zip` | Extract anywhere | None (download again) |
 | macOS Apple Silicon | `RadWright-Screw-<ver>-macOS-arm64.zip` | Extract, right-click > Open | None |
 
 Requirements to tell users: Windows 10/11 64-bit, an NVIDIA GPU with a current driver
 (segmentation runs on the GPU), about 6.5 GB free disk for the app (the Spine Only models
-are included), and an internet connection for updates. Only the Total task or Fast quality
+are included), and an internet connection for web setup and updates. Web setup downloads
+about 4.5 GB and checks free space before starting the download. Only the Total task or Fast quality
 downloads extra models (up to 1.4 GB) on first use.
 
 ## Release steps
@@ -26,19 +28,20 @@ downloads extra models (up to 1.4 GB) on first use.
    pairs and `THIRD_PARTY_NOTICES.md` (`tests/test_version.py` checks them). Run the
    checks in `AGENTS.md`.
 2. **Tag and build.** `git tag -a vX.Y.Z -m "RadWright Screw X.Y.Z"` and push the tag.
-   The **Build desktop packages** workflow builds Windows (ZIP, installer, update layers)
+   The **Build desktop packages** workflow builds Windows (ZIP, both installers, update layers)
    and macOS, runs `--self-check`, and uploads the artifacts. A local Windows build
    (`scripts\build_desktop.py`) produces the same files.
 3. **Smoke-test as a normal user.** On a Windows account *without* administrator rights:
-   run the installer, start the app from the Start menu, load a sample CT, run
-   segmentation once, then uninstall. (RadWright Spine shipped a build that every user
+   run WebSetup, start the app from the Start menu, load a sample CT, run
+   segmentation once, upgrade in place with the full installer, then uninstall. (RadWright Spine shipped a build that every user
    could not start because the developer PC always ran as administrator.)
 4. **Publish to R2.** Everything users download is hosted on R2, because GitHub limits
    each file to 2 GB and the installer `.bin` is about 2.8 GB. Put the macOS ZIP in
    `release\` next to the Windows files, then from the Windows build machine run
-   `python scripts\publish_update.py release\update --downloads <the .exe, .bin and
-   ZIPs> --dry-run` (the exact command is in the build guide). Check that only the
-   expected layers are new, then run it without `--dry-run`. The installer and ZIPs land
+   `python scripts\publish_update.py release\update --downloads <WebSetup.exe, full Setup.exe,
+   .bin slices and ZIPs> --dry-run` (the exact command is in the build guide). Check that only the
+   expected layers are new and the web index precedes the latest manifest, then run it
+   without `--dry-run`. The installers and ZIPs land
    in `radwright-screw/downloads/<version>/`; installed apps see the new version on
    their next start.
 5. **Create the GitHub Release** (`gh release create vX.Y.Z --verify-tag --notes-file
@@ -49,7 +52,8 @@ downloads extra models (up to 1.4 GB) on first use.
 ## Rolling back
 
 Copy `radwright-screw/versions/<previous>/components.json` over
-`radwright-screw/latest/components.json` in R2. Apps that have not updated yet stay on
+`radwright-screw/latest/components.json` in R2. Keep the matching
+`latest/web-<manifest-sha256>.txt` available for web installs. Apps that have not updated yet stay on
 the previous version. Apps that already updated keep the new version; ship a fixed
 version with a higher number.
 
@@ -57,7 +61,7 @@ version with a higher number.
 
 - **Download page.** RadWright Spine has a site with the latest version, download links,
   requirements and SmartScreen instructions. RadWright Screw has none yet; it would link
-  to `radwright-screw/downloads/<version>/` on R2.
+  to WebSetup.exe in `radwright-screw/downloads/<version>/` on R2.
 - **User manual.** `docs/USER_GUIDE*.md` is a developer-facing reference. A user manual
   (installation, first plan, reading the grades, limits) is to be written and reviewed
   by the owner before release.

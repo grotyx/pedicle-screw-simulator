@@ -116,7 +116,16 @@ jobs:
         with:
           name: ${{ matrix.artifact }}-Setup-v${{ env.APP_VERSION }}
           path: |
-            release/*.exe
+            release/*-Setup.exe
             release/*.bin
+          if-no-files-found: error
+          compression-level: 0
+
+      - name: Upload Windows web installer
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v5
+        with:
+          name: ${{ matrix.artifact }}-WebSetup-v${{ env.APP_VERSION }}
+          path: release/*-WebSetup.exe
           if-no-files-found: error
           compression-level: 0

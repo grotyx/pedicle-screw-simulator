@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import os
 import zipfile
 
 import pytest
@@ -49,6 +50,17 @@ def test_layer_archive_holds_its_files_and_matches_its_checksum(tmp_path):
     assert archive.stat().st_size == cuda["size"]
     with zipfile.ZipFile(archive) as zf:
         assert zf.namelist() == ["_internal/torch/lib/cudnn64_9.dll"]
+
+
+def test_unchanged_layer_has_the_same_archive_bytes_in_separate_builds(tmp_path):
+    first = _fake_dist(tmp_path / "first")
+    second = _fake_dist(tmp_path / "second")
+    for folder, timestamp in ((first, 1_600_000_000), (second, 1_700_000_000)):
+        os.utime(folder / "_internal/torch/lib/cudnn64_9.dll", (timestamp, timestamp))
+
+    before = app_update.build_layers(first, "0.2.8", tmp_path / "out-first")["layers"]["cuda"]
+    after = app_update.build_layers(second, "0.2.9", tmp_path / "out-second")["layers"]["cuda"]
+    assert before == after
 
 
 def test_update_plan_downloads_only_the_changed_layers(tmp_path):

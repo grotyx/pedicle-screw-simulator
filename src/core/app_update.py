@@ -99,14 +99,23 @@ def build_layers(dist: Path, version: str, out: Path) -> Dict:
     for name, rels in files.items():
         listing = "".join(f"{rel}\0{_sha256(dist / rel)}\n" for rel in rels)
         layer_id = hashlib.sha256(listing.encode("utf-8")).hexdigest()[:16]
-        archive = f"layers/{name}-{layer_id}.zip"
+        # Keep the layer ID stable for installed copies. Use a new archive key
+        # so an older, timestamp-dependent ZIP can stay immutable on the server.
+        archive_id = hashlib.sha256(f"zip-stored-v1:{layer_id}".encode("ascii")).hexdigest()[:16]
+        archive = f"layers/{name}-{archive_id}.zip"
         target = out / archive
         if not target.exists():
             # Stored, not deflated: the big DLLs barely compress and the layer
             # is fetched once per change.
             with zipfile.ZipFile(target, "w", zipfile.ZIP_STORED, allowZip64=True) as zf:
                 for rel in rels:
-                    zf.write(dist / rel, rel)
+                    source = dist / rel
+                    # ZipInfo supplies a fixed timestamp and platform metadata.
+                    entry = zipfile.ZipInfo(rel)
+                    entry.create_system = 0
+                    entry.file_size = source.stat().st_size
+                    with source.open("rb") as handle, zf.open(entry, "w") as zipped:
+                        shutil.copyfileobj(handle, zipped, _CHUNK)
         layers[name] = {
             "id": layer_id,
             "archive": archive,

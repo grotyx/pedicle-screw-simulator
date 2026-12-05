@@ -7,7 +7,7 @@
 | Platform | Output | Build environment |
 |---|---|---|
 | macOS Apple Silicon | `.app` inside a ZIP archive | macOS arm64 |
-| Windows x64 | Installer (`…-Setup.exe` + `.bin` slices) and a portable ZIP | Windows x64 |
+| Windows x64 | Web installer, full offline installer and portable ZIP | Windows x64 |
 
 PyInstaller is not a cross-compiler. Each package must be built on its target operating system.
 
@@ -24,7 +24,7 @@ The archive is written to `release/`. The app is unsigned and not notarized, so 
 
 ## Local Windows build
 
-Run in PowerShell with Python 3.12 and [Inno Setup 6](https://jrsoftware.org/isinfo.php) installed
+Run in PowerShell with Python 3.12 and [Inno Setup 6.3 or later](https://jrsoftware.org/isinfo.php) installed
 (`winget install JRSoftware.InnoSetup --scope user`):
 
 ```powershell
@@ -34,9 +34,13 @@ py -3.12 -m venv venv
 .\venv\Scripts\python.exe scripts\build_desktop.py
 ```
 
-`release\` then holds two outputs:
+`release\` then holds these downloads:
 
-- **Installer**: `RadWright-Screw-<version>-Windows-x64-Setup.exe` with one or
+- **Web installer**: `RadWright-Screw-<version>-Windows-x64-WebSetup.exe` is a
+  single file. It downloads the latest release (about 4.5 GB) from the update
+  server on Windows 10/11 and installs it to the same location as the full
+  installer. On one drive, allow roughly twice the download size for setup.
+- **Full offline installer**: `RadWright-Screw-<version>-Windows-x64-Setup.exe` with one or
   more `…-Setup-N.bin` files beside it (the CUDA runtime makes the payload several GB,
   so Inno Setup splits it). Keep them in one folder and run the `.exe`. It installs
   per user into `%LOCALAPPDATA%\Programs\RadWright Screw` without an
@@ -46,7 +50,7 @@ py -3.12 -m venv venv
 - **Portable ZIP**: `PedicleScrewSimulator.exe` and its required `_internal` folder.
   Keep the complete folder together.
 
-Pass `--no-installer` to build only the ZIP. The installer is not code-signed, so
+Pass `--no-installer` to skip both installers. The installers are unsigned, so
 Windows SmartScreen may warn on first run (**More info** > **Run anyway**).
 
 ## RadWright Screw artwork
@@ -131,7 +135,9 @@ A Windows build also writes `release\update\`: one ZIP per layer and
 | `app` | the executable (our code) and loose files | every release |
 
 Each layer is named by a hash of its files, so publishing skips layers the server
-already has and the app downloads only layers whose hash changed. Upload with:
+already has and the app downloads only layers whose hash changed. The first
+release with Web Setup publishes reproducible ZIPs under new archive keys.
+Existing installations still reuse layers with the same files. Upload with:
 
 ```powershell
 .\venv\Scripts\python.exe -m pip install boto3
@@ -140,14 +146,23 @@ already has and the app downloads only layers whose hash changed. Upload with:
 ```
 
 It writes to the `spinemetrics-dl` R2 bucket under `radwright-screw/`, served at
-`https://dl.spinemetrics.sangmin.me/radwright-screw/`. `--downloads` puts the installer
-`.exe` + `.bin` and the ZIPs under `downloads/<version>/` (everything is hosted on R2;
+`https://dl.spinemetrics.sangmin.me/radwright-screw/`. The `--downloads` glob
+includes WebSetup.exe, the full installer EXE and BIN slices, and the ZIPs.
+All go under `downloads/<version>/` (everything is hosted on R2;
 GitHub limits files to 2 GB). Credentials come from
 `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_ACCOUNT_ID` or
 `%USERPROFILE%\.spinemetrics\r2.env` (never commit it). `latest/components.json` is
-uploaded last, so clients never see a release with missing layers. To roll back, copy
-`versions/<old>/components.json` over `latest/components.json`. Set `PSS_UPDATE_URL` to
-test against another server, or `PSS_NO_UPDATE=1` to turn the check off.
+uploaded after the layers and its matching `latest/web-<manifest-sha256>.txt`
+index. The index lists each archive's path, size and SHA-256. Web Setup hashes
+the manifest it fetched to select the index for that release, even if a publish
+happens while setup runs. It stages and checks the ZIP64 layers using Windows
+PowerShell's .NET ZipFile API, then writes the manifest after the installed
+files pass verification.
+
+To roll back, copy `versions/<old>/components.json` over
+`latest/components.json`. Keep the matching index available for web installs.
+Set `PSS_UPDATE_URL` to test app updates against another server, or
+`PSS_NO_UPDATE=1` to turn the app's update check off.
 
 ## Package size
 

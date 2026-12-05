@@ -110,7 +110,9 @@ python -m pip install -r requirements-lock.txt
 GitHub의 **Build desktop packages** workflow에서 다음 파일을 각각 생성합니다.
 
 - macOS Apple Silicon용 `.app`
-- Windows x64용 설치 프로그램(사용자별 설치, 관리자 승인 불필요)과 포터블 ZIP
+- Windows x64용 단일 파일 웹 설치 프로그램, 전체 오프라인 설치 프로그램, 포터블 ZIP
+
+Windows 10 또는 11에서 `…-Windows-x64-WebSetup.exe`를 실행하십시오. 최신 버전(약 4.5 GB)을 내려받으며 여유 공간을 확인합니다. 관리자 승인 없이 사용자별로 설치되며, 설치된 앱은 업데이트를 자동으로 확인합니다.
 
 [데스크톱 빌드 안내](docs/BUILDING_DESKTOP.ko.md)를 참고하십시오. 현재 macOS 앱은 Apple 공증을 받지 않았으므로 최초 실행 시 앱을 우클릭하고 **Open**을 선택해야 할 수 있습니다.
 

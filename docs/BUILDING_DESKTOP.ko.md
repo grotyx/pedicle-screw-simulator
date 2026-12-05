@@ -7,7 +7,7 @@
 | 플랫폼 | 결과물 | 빌드 환경 |
 |---|---|---|
 | macOS Apple Silicon | ZIP 안의 `.app` | macOS arm64 |
-| Windows x64 | 설치 프로그램(`…-Setup.exe` + `.bin` 조각)과 포터블 ZIP | Windows x64 |
+| Windows x64 | 웹 설치 프로그램, 전체 오프라인 설치 프로그램, 포터블 ZIP | Windows x64 |
 
 PyInstaller는 교차 컴파일러가 아니므로 각 운영체제용 패키지는 해당 운영체제에서 별도로 만들어야 합니다.
 
@@ -24,7 +24,7 @@ python scripts/build_desktop.py
 
 ## Windows에서 직접 빌드
 
-Python 3.12와 [Inno Setup 6](https://jrsoftware.org/isinfo.php)이 설치된 PowerShell에서
+Python 3.12와 [Inno Setup 6.3 이상](https://jrsoftware.org/isinfo.php)이 설치된 PowerShell에서
 실행합니다(`winget install JRSoftware.InnoSetup --scope user`).
 
 ```powershell
@@ -34,9 +34,13 @@ py -3.12 -m venv venv
 .\venv\Scripts\python.exe scripts\build_desktop.py
 ```
 
-`release\`에 두 가지 결과물이 생깁니다.
+`release\`에 다음 다운로드 파일이 생깁니다.
 
-- **설치 프로그램**: `RadWright-Screw-<버전>-Windows-x64-Setup.exe`와 그 옆의
+- **웹 설치 프로그램**: `RadWright-Screw-<버전>-Windows-x64-WebSetup.exe` 한 파일입니다.
+  Windows 10/11에서 업데이트 서버의 최신 버전(약 4.5 GB)을 내려받아 전체 설치
+  프로그램과 같은 위치에 설치합니다. 한 드라이브에서 설치할 때는 다운로드 크기의
+  약 두 배에 해당하는 여유 공간을 확보하십시오.
+- **전체 오프라인 설치 프로그램**: `RadWright-Screw-<버전>-Windows-x64-Setup.exe`와 그 옆의
   `…-Setup-N.bin` 파일들입니다(CUDA 런타임 때문에 수 GB라 Inno Setup이 나눕니다).
   한 폴더에 두고 `.exe`를 실행합니다. 관리자 승인 없이 사용자별로
   `%LOCALAPPDATA%\Programs\RadWright Screw`에 설치되고, 시작 메뉴 항목(바탕화면
@@ -45,7 +49,7 @@ py -3.12 -m venv venv
 - **포터블 ZIP**: `PedicleScrewSimulator.exe`와 실행에 필요한 `_internal` 폴더입니다.
   두 항목을 분리하거나 일부 파일만 이동하면 안 됩니다.
 
-ZIP만 만들려면 `--no-installer`를 붙입니다. 설치 프로그램은 코드 서명이 없어서 처음
+두 설치 프로그램을 모두 건너뛰려면 `--no-installer`를 붙입니다. 설치 프로그램은 코드 서명이 없어서 처음
 실행할 때 Windows SmartScreen 경고가 뜰 수 있습니다(**추가 정보** > **실행**).
 
 ## RadWright Screw 이미지 자산
@@ -130,7 +134,9 @@ Windows 빌드는 `release\update\`도 만듭니다. 레이어별 ZIP과 `compon
 | `app` | 실행 파일(우리 코드)과 바깥 파일 | 매 릴리스 |
 
 레이어 이름에 파일 해시가 붙어 있어서, 게시할 때는 서버에 이미 있는 레이어를 건너뛰고
-앱은 해시가 바뀐 레이어만 받습니다. 업로드:
+앱은 해시가 바뀐 레이어만 받습니다. 웹 설치 프로그램이 포함된 첫 릴리스에서는 동일한
+파일에서 항상 같은 ZIP을 만들고, 새 키로 게시합니다. 설치된 앱은 파일이 그대로인
+레이어를 재사용합니다.
 
 ```powershell
 .\venv\Scripts\python.exe -m pip install boto3
@@ -139,14 +145,21 @@ Windows 빌드는 `release\update\`도 만듭니다. 레이어별 ZIP과 `compon
 ```
 
 R2 버킷 `spinemetrics-dl`의 `radwright-screw/` 아래에 올리고,
-`https://dl.spinemetrics.sangmin.me/radwright-screw/`로 제공합니다. `--downloads`는 설치
-프로그램 `.exe` + `.bin`과 ZIP을 `downloads/<버전>/`에 올립니다(모두 R2에 둡니다. GitHub는
+`https://dl.spinemetrics.sangmin.me/radwright-screw/`로 제공합니다. `--downloads`의 와일드카드에는
+WebSetup.exe, 전체 설치 프로그램 EXE와 BIN 조각, ZIP이 포함됩니다. 이 파일들은
+`downloads/<버전>/`에 올라갑니다(모두 R2에 둡니다. GitHub는
 파일 하나를 2 GB로 제한합니다). 인증 정보는
 `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_ACCOUNT_ID` 환경 변수 또는
 `%USERPROFILE%\.spinemetrics\r2.env`에서 읽습니다(커밋 금지). `latest/components.json`을
-맨 마지막에 올리므로 레이어가 빠진 릴리스가 앱에 보이지 않습니다. 되돌리려면
-`versions/<이전>/components.json`을 `latest/components.json`에 덮어씁니다. 다른 서버로
-시험하려면 `PSS_UPDATE_URL`, 확인을 끄려면 `PSS_NO_UPDATE=1`을 씁니다.
+레이어와 해당 `latest/web-<manifest-sha256>.txt` 목록을 올린 뒤 게시합니다.
+목록에는 각 압축 파일의 경로, 크기, SHA-256이 들어 있습니다. 웹 설치 프로그램은
+받은 manifest의 해시로 목록을 찾아 설치 중에 새 릴리스가 게시되어도 같은 버전의
+레이어를 받습니다. Windows PowerShell에서 .NET ZipFile API로 ZIP64 레이어를
+임시 폴더에 풀고 확인한 뒤, 설치 파일 검증이 끝나면 manifest를 씁니다.
+
+되돌리려면 `versions/<이전>/components.json`을 `latest/components.json`에
+덮어쓰고, 웹 설치에 필요한 해당 목록을 유지합니다. 다른 서버에서 앱 업데이트를
+시험하려면 `PSS_UPDATE_URL`, 앱의 업데이트 확인을 끄려면 `PSS_NO_UPDATE=1`을 씁니다.
 
 ## 패키지 크기
 
