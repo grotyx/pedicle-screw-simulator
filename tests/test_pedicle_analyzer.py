@@ -2078,6 +2078,38 @@ def test_l5_isthmus_stays_in_the_first_neck_behind_the_body(residual_midline):
         assert sign * (center[0] - result.vertebral_body_center[0]) > 0
 
 
+def test_l5_coronal_search_rejects_a_midline_crossing_body_remnant():
+    bone = np.zeros((44, 60, 80), dtype=np.uint8)
+    bone[10:35, 8:30, 16:65] = 27
+    for x in (16, 56):
+        bone[17:35, 28:48, x:x + 9] = 27
+    # The slab sits below the canal opening and crosses 6 mm past the midline.
+    bone[11:17, 28:36, 34:56] = 27
+
+    analyzer = PedicleAnalyzer(sitk.GetImageFromArray(bone))
+    result = analyzer.analyze_pedicle(analyzer.get_available_vertebrae()[0])
+
+    assert result.method == "coronal_isthmus"
+    assert result.left_pedicle_center is not None
+    assert result.left_pedicle_center[0] - result.vertebral_body_center[0] >= 12.0
+
+
+def test_l5_coronal_search_accepts_a_small_first_section_midline_overlap():
+    bone = np.zeros((44, 60, 80), dtype=np.uint8)
+    bone[10:35, 8:30, 16:65] = 27
+    bone[17:29, 28:48, 44:53] = 27
+    # The medial edge of the first section extends 1 mm past x = 40.
+    bone[17, 30, 39:44] = 27
+
+    analyzer = PedicleAnalyzer(sitk.GetImageFromArray(bone))
+    found = analyzer._find_pedicle_coronal(
+        bone == 27, (40.0, 19.0, 22.0), (10, 34), "left", l5=True,
+    )
+
+    assert found is not None
+    assert found["isthmus_window_j"][0] == 30
+
+
 def test_l5_axis_does_not_follow_a_pedicle_track_toward_the_opposite_entry():
     bone = np.zeros((44, 60, 100), dtype=np.uint8)
     bone[10:35, 8:30, 15:86] = 27

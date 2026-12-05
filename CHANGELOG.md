@@ -13,6 +13,12 @@ current version; every other place the version appears is derived from it.
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed a 0.2.9 regression where automatic planning on some CT scans placed a
+  short screw inside the L5 vertebral body on one side after mistaking a piece
+  of the back of the body for the pedicle.
+
 ## [0.2.9] - 2026-12-04
 
 ### Changed

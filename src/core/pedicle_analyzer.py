@@ -1466,6 +1466,10 @@ class PedicleAnalyzer:
                     continue          # a stair-step sliver, not a pedicle
                 if l5 and (np.ptp(coords[:, 0]) + 1) * sz < self.MIN_CORONAL_HEIGHT_MM:
                     continue
+                # A pedicle stays on its side. A wide crossing comes from the posterior body or arch.
+                medial_edge = coords[:, 1].min() if lateral_sign > 0 else coords[:, 1].max()
+                if (medial_edge - cx) * lateral_sign < -band:
+                    continue
                 z_mean, x_mean = coords.mean(axis=0)
                 center_lps = self._continuous_ijk_to_lps(x_mean, j, z_mean)
                 lateral_mm = (center_lps[0] - body_center_lps[0]) * lateral_sign
