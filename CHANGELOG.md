@@ -13,6 +13,8 @@ current version; every other place the version appears is derived from it.
 
 ## [Unreleased]
 
+## [0.2.10] - 2026-12-05
+
 ### Added
 
 - A one-file Windows web installer downloads and verifies the latest release,
@@ -821,7 +823,8 @@ Initial public baseline.
 - JSON plan save/load, CSV and STL export.
 - Three UI themes.
 
-[Unreleased]: https://github.com/grotyx/pedicle-screw-simulator/compare/v0.2.9...HEAD
+[Unreleased]: https://github.com/grotyx/pedicle-screw-simulator/compare/v0.2.10...HEAD
+[0.2.10]: https://github.com/grotyx/pedicle-screw-simulator/compare/v0.2.9...v0.2.10
 [0.2.9]: https://github.com/grotyx/pedicle-screw-simulator/compare/v0.2.8...v0.2.9
 [0.2.8]: https://github.com/grotyx/pedicle-screw-simulator/compare/v0.2.7...v0.2.8
 [0.2.7]: https://github.com/grotyx/pedicle-screw-simulator/compare/v0.2.6...v0.2.7

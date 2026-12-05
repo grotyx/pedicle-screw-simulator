@@ -13,6 +13,8 @@ Pedicle Screw Simulator의 주요 변경 사항을 기록합니다.
 
 ## [Unreleased]
 
+## [0.2.10] - 2026-12-05
+
 ### 추가
 
 - 단일 파일 Windows 웹 설치 프로그램이 최신 릴리스를 내려받아 검증하고 사용자별로
@@ -761,7 +763,8 @@ anterior margin까지 늘리며, 등급은 head가 아니라 축이 뼈에 들�
 - JSON 계획 저장·불러오기, CSV·STL 내보내기.
 - 세 가지 UI 테마.
 
-[Unreleased]: https://github.com/grotyx/pedicle-screw-simulator/compare/v0.2.9...HEAD
+[Unreleased]: https://github.com/grotyx/pedicle-screw-simulator/compare/v0.2.10...HEAD
+[0.2.10]: https://github.com/grotyx/pedicle-screw-simulator/compare/v0.2.9...v0.2.10
 [0.2.9]: https://github.com/grotyx/pedicle-screw-simulator/compare/v0.2.8...v0.2.9
 [0.2.8]: https://github.com/grotyx/pedicle-screw-simulator/compare/v0.2.7...v0.2.8
 [0.2.7]: https://github.com/grotyx/pedicle-screw-simulator/compare/v0.2.6...v0.2.7
